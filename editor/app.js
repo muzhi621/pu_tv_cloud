@@ -67,6 +67,8 @@ const state = {
     prefsFile: '',
     keys: '',
     cookie: '',
+    editId: '',           // 非空 = 正在编辑已有账号（保存时带上 id 覆盖，而不是新建）
+    editLabel: '',        // 编辑态显示用
   },
   panLogin: null,         // 扫码会话：{sessionId, provider, name, qr, tip, status, message, debug}
   panLoginTimer: 0,       // 轮询定时器句柄
@@ -4075,11 +4077,19 @@ function renderPanLogin() {
       + esc(debug.map((item) => `[${item.step}] HTTP ${item.status}\n${item.body || ''}`).join('\n\n'))
       + '</pre></details>'
     : '';
+  // 轮询期间的原始返回直接摊在明面上：之前就是把它折叠起来，才让
+  // 「client_id 漏传 → 恒返回 Token Not Found」这种问题看起来像「一直在等」。
+  const last = debug.length ? debug[debug.length - 1] : null;
+  const trace = (login.status === 'wait' && last)
+    ? '<p class="meta pan-trace">最近一次轮询：HTTP ' + esc(String(last.status))
+      + ' · ' + esc(String(last.body || '').slice(0, 140)) + '</p>'
+    : '';
   host.innerHTML = '<h2>扫码登录 · ' + esc(login.name || providerName(login.provider)) + '</h2>'
     + '<p class="meta">' + esc(login.tip || '') + '</p>'
     + '<div class="pan-qr">' + qr + '</div>'
     + '<p class="pan-login-state' + (login.status === 'error' ? ' err' : '') + '">'
     + esc(panLoginState(login)) + '</p>'
+    + trace
     + debugHtml
     + '<p class="hint">扫码只拿到「登录态」（Cookie），不会保存网盘账号密码。'
     + '拿到后立刻加密存进云端账号库，编辑器默认看不到明文。</p>'
@@ -4113,6 +4123,8 @@ async function startPanLogin() {
         label: state.panForm.label,
         prefsFile: state.panForm.prefsFile || (meta && meta.prefsFile) || '',
         keys: parsePanKeys(state.panForm.keys || ((meta && meta.keys) || []).join(',')),
+        // 有 editId 表示「重新扫码刷新这个账号」，服务端会覆盖而不是新增。
+        accountId: state.panForm.editId || '',
       }),
     });
     state.panLogin = {
@@ -4158,14 +4170,18 @@ async function pollPanLogin() {
       state.panLogin = { ...state.panLogin, status: 'confirmed', debug: arr(data.debug) };
       renderPanLogin();
       const name = (data.account && data.account.label) || '网盘账号';
+      state.panForm.editId = '';
+      state.panForm.editLabel = '';
       await loadPan(true);
       toast('已保存：' + name);
-      message('「' + name + '」登录成功，凭据已加密存进云端。'
+      message('「' + name + '」' + (data.updated ? '凭据已更新' : '登录成功')
+        + '，已加密存进云端。'
         + '到「套餐管理」或「终端管理」里勾选它，终端下次同步就会带上。', 'ok');
       window.setTimeout(() => closePanLogin(), 1200);
       render();
       return;
     }
+    if (data.status === 'expired') stopPanPolling();
     // wait / scanned / error / expired：只更新状态，不打断轮询（error 也继续，
     // 用户重新扫一次同一个二维码往往就过了；真过期会返回 expired 并停）。
     state.panLogin = {
@@ -4247,7 +4263,13 @@ function renderPanLibrary() {
       + esc(formatWhen(account.updatedAt)) + '</span></td>'
       + '<td class="pan-actions">'
       + '<button class="tiny" data-pan="check" data-id="' + esc(account.id) + '">'
-      + (state.panChecking === account.id ? '校验中…' : '校验') + '</button>'
+      + (state.panChecking === account.id ? '测试中…' : '测试有效性') + '</button>'
+      + '<button class="tiny" data-pan="edit" data-id="' + esc(account.id) + '">'
+      + '编辑</button>'
+      + (providerMeta(account.provider) && providerMeta(account.provider).qr
+        ? '<button class="tiny" data-pan="rescan" data-id="' + esc(account.id) + '">'
+          + '重新扫码</button>'
+        : '')
       + '<button class="tiny" data-pan="' + (reveal ? 'hide' : 'reveal') + '" data-id="'
       + esc(account.id) + '">' + (reveal ? '隐藏' : '显示') + '</button>'
       + '<button class="tiny danger" data-pan="delete" data-id="' + esc(account.id)
@@ -4294,31 +4316,150 @@ function renderPanLibrary() {
     + 'Cookie 过期（常见于在手机上退出登录、或同账号在多处反复登录）时，重新扫码即可。</p>';
 }
 
+/** 手工填写的图文教程：三个框分别是什么、Cookie 具体从哪一步复制。 */
+function panManualGuide(meta) {
+  const loginUrl = meta && meta.loginUrl ? meta.loginUrl : '';
+  const cookieNames = meta && meta.cookieNames ? meta.cookieNames : '';
+  const prefsFile = meta && meta.prefsFile ? meta.prefsFile : '';
+  const keys = meta ? arr(meta.keys).join('、') : '';
+  const providerName2 = meta ? meta.name : '这个网盘';
+  return '<div class="pan-guide-box">'
+    + '<p class="pan-guide-title">手工填写教程 · ' + esc(providerName2) + '</p>'
+
+    + '<details class="pan-guide" open><summary>① prefs 文件名 —— 写到 Android 的哪个文件里</summary>'
+    + '<p>Android 应用把设置存在 <code>/data/data/包名/shared_prefs/</code> 下的 xml 文件里，'
+    + 'jar 就是从这个目录读网盘登录态的。所以这一栏填的是<b>文件名</b>，要带 <code>.xml</code>。</p>'
+    + '<ul><li>选好「网盘类型」后已经自动填好' + (prefsFile ? '（<code>' + esc(prefsFile)
+      + '</code>）' : '') + '，通常不用改。</li>'
+    + '<li>不确定是哪一个？终端 → 影音页「诊断」→「扫描宿主存储」，'
+    + '会列出 <code>shared_prefs</code> 里所有文件名和里面的键。</li></ul></details>'
+
+    + '<details class="pan-guide"><summary>② 键名 —— 那个文件里的「哪一行」</summary>'
+    + '<p>一个 xml 里有很多键，这里要填 jar 真正读取的那一条。</p>'
+    + '<ul><li><b>它和浏览器里看到的 Cookie 名不是一回事。</b>'
+    + '浏览器里是 <code>__pus</code>、<code>BDUSS</code> 这种；这里要填 jar 内部的键名'
+    + (keys ? '（' + esc(providerName2) + ' 预设是 <code>' + esc(keys) + '</code>）' : '')
+    + '。</li>'
+    + '<li>填错不会弄坏任何东西，只是不生效 —— 大胆试。</li>'
+    + '<li>可以一次填多个（逗号分隔），同一份值会写进每个键。猜不准时就用这招：'
+    + 'jar 只读它自己那一个，多写无害。</li>'
+    + '<li><b>例外</b>：像「瓜子」这种每个键的值都不一样的，不能用逗号，'
+    + '要改用下面的 JSON 方式逐键填写。</li>'
+    + '<li>怎么确认：终端诊断页「扫描宿主存储」里能看到真实键名。</li></ul></details>'
+
+    + '<details class="pan-guide"><summary>③ Cookie / 凭证值 —— 从浏览器复制（最常见的一步）</summary>'
+    + '<ol>'
+    + '<li>电脑浏览器打开 ' + (loginUrl
+      ? '<a href="' + esc(loginUrl) + '" target="_blank" rel="noopener">' + esc(loginUrl) + '</a>'
+      : '该网盘网页版')
+    + '，用<b>要下发到电视的那个账号</b>登录</li>'
+    + '<li>按 <code>F12</code>（或右键 → 检查）打开开发者工具，切到 <b>Network / 网络</b></li>'
+    + '<li>刷新页面，在请求列表里随便点一条</li>'
+    + '<li>右侧 <b>Headers</b> → <b>Request Headers</b> → 找到 <code>Cookie:</code> 那一行</li>'
+    + '<li>复制 <code>Cookie:</code> <b>冒号后面</b>的整串，粘到下面的输入框</li>'
+    + '</ol>'
+    + '<p class="meta">怎么判断复制全了：'
+    + (cookieNames ? '串里应该能看到 <code>' + esc(cookieNames) + '</code>。' : '')
+    + '三个常见错误 ——'
+    + '① 把 <code>Cookie:</code> 前缀也复制进去了（要去掉）；'
+    + '② 复制成多行（把换行删掉，或用分号连接）；'
+    + '③ 复制了 Response Headers 里的 <code>set-cookie</code>（那是服务端写的，不是你的登录态）。'
+    + '</p></details>'
+
+    + '<details class="pan-guide"><summary>④ 更省事：让终端把凭证导出成 JSON</summary>'
+    + '<p>如果这个账号在某台终端上已经登录过，直接导出比手抄可靠得多：</p>'
+    + '<ol><li>终端 → 影音页 →「诊断」→ 底部「导出网盘凭证」</li>'
+    + '<li>结果自动进剪贴板，形如 <code>{"prefsFile":"…","entries":[{"key":"…","value":"…"}]}</code></li>'
+    + '<li>把它整个粘到下面第 ③ 个框里就行 —— 文件名和键值会<b>直接从 JSON 里读</b>，'
+    + '上面两栏留空也不影响保存</li></ol>'
+    + '<p class="meta">这条路径连「每个键不同值」都能正确写入，是最稳的方式。</p></details>'
+    + '</div>';
+}
+
 function panManualForm(form, meta) {
-  return '<div class="pan-manual">'
-    + '<label class="df-field"><span>prefs 文件名（shared_prefs 目录下）</span>'
+  const editing = !!form.editId;
+  const banner = editing
+    ? '<div class="pan-edit-note"><b>正在编辑「' + esc(form.editLabel || form.editId)
+      + '」</b> —— 改完点「保存修改」会覆盖原来那份凭据（账号名与引用关系不变）。'
+      + '<button class="tiny ghost" data-pan="manual-cancel">取消编辑</button></div>'
+    : '';
+  return '<div class="pan-manual">' + banner + panManualGuide(meta)
+    + '<label class="df-field"><span>prefs 文件名（shared_prefs 目录下，要带 .xml）</span>'
     + '<input type="text" data-pan-input="prefsFile" value="' + esc(form.prefsFile)
     + '" placeholder="NewWxovFw_preferences.xml"></label>'
-    + '<label class="df-field"><span>键名（多个用逗号分隔，值会同时写进这些键）</span>'
+    + '<label class="df-field"><span>键名（多个用逗号分隔，同一份值会写进每个键）</span>'
     + '<input type="text" data-pan-input="keys" value="' + esc(form.keys)
     + '" placeholder="wx_quark_cookie"></label>'
-    + '<label class="df-field"><span>Cookie / 凭证值</span>'
+    + '<label class="df-field"><span>Cookie / 凭证值（也可以直接粘终端导出的 JSON）</span>'
     + '<textarea rows="4" data-pan-input="cookie" style="font-family:monospace"'
     + ' placeholder="__pus=...; __puus=...">' + esc(form.cookie) + '</textarea></label>'
-    + '<p class="meta">键名不确定时，先勾上预置键；把同一份值写进多个候选键对 jar 无害'
-    + '（它只读自己那个）。实在不确定就先用终端诊断页「导出网盘凭证」看一眼真实键名。'
-    + (meta && meta.experimental ? '<br>该网盘为实验支持，扫码失败时请走这条路。' : '') + '</p>'
-    + '<div class="toolbar"><button class="primary" data-pan="manual-save">保存账号</button></div>'
-    + '</div>';
+    + '<p class="meta">粘的是 <code>{"prefsFile":…,"entries":[…]}</code> 形式时，'
+    + '会按里面的键值逐条写入（推荐用于多键网盘）。'
+    + (meta && meta.experimental ? '<br>该网盘为实验支持，扫码拿不到就走这条路。' : '') + '</p>'
+    + '<div class="toolbar"><button class="primary" data-pan="manual-save">'
+    + (editing ? '保存修改' : '保存账号') + '</button>'
+    + (editing ? '' : '<button class="ghost" data-pan="manual-toggle">收起</button>')
+    + '</div></div>';
+}
+
+/** 解析终端「导出网盘凭证」生成的 JSON；不是 JSON 就返回 null。 */
+function importPanExport(raw) {
+  const text = String(raw || '').trim();
+  if (!text.startsWith('{')) return null;
+  try {
+    const doc = JSON.parse(text);
+    const prefsFile = String(doc.prefsFile || '').trim();
+    const entries = arr(doc.entries)
+      .filter((item) => item && String(item.key || '').trim())
+      .map((item) => ({ key: String(item.key).trim(), value: String(item.value || '') }));
+    if (!prefsFile || !entries.length) return null;
+    return { prefsFile, entries };
+  } catch (_) {
+    return null;
+  }
 }
 
 function onPanFormInput(target) {
   const kind = target.dataset.panInput;
   const id = target.dataset.id || '';
+  // 同一个 `prefsFile` 标签在「手工添加表单」和「内联凭证（高级）」里都出现，
+  // 靠 scope 区分，否则内联值会被写进表单状态、文档永远拿不到。
+  const scope = target.dataset.panScope || 'form';
   if (kind === 'label' && id) {
     // 账号重命名：直接改库（低频操作，不必再点保存）。
     const account = panAccounts().find((item) => item.id === id);
     if (account) account.label = String(target.value || '').trim().slice(0, 60);
+    return;
+  }
+  if (scope === 'inline') {
+    if (!state.doc || !isObj(state.doc.sections)) return;
+    if (!isObj(state.doc.sections.pan)) {
+      state.doc.sections.pan = {
+        managed: false, accountIds: [], targets: [], prefsFile: '', entries: [],
+      };
+    }
+    const pan = state.doc.sections.pan;
+    if (kind === 'prefsFile') {
+      pan.prefsFile = String(target.value || '').trim().slice(0, 64);
+      pan.managed = true;
+      markDirty();
+      return;
+    }
+    if (kind === 'entries') {
+      try {
+        const parsed = JSON.parse(target.value || '[]');
+        if (!Array.isArray(parsed)) return;
+        pan.entries = parsed
+          .filter((item) => item && typeof item === 'object' && !Array.isArray(item))
+          .map((item) => ({
+            key: String(item.key == null ? '' : item.key),
+            value: String(item.value == null ? '' : item.value),
+          }));
+        // 有内容就顺手打开「云端接管本节」，少一个「填了却没生效」的坑。
+        if (pan.entries.length || pan.prefsFile) pan.managed = true;
+        markDirty();
+      } catch (_) { /* 半截 JSON：等服务端保存时再报错 */ }
+    }
     return;
   }
   if (kind === 'provider') {
@@ -4326,36 +4467,12 @@ function onPanFormInput(target) {
     render();
     return;
   }
+  if (kind === 'label') {
+    state.panForm.label = String(target.value || '').trim().slice(0, 60);
+    return;
+  }
   if (kind === 'prefsFile' || kind === 'keys' || kind === 'cookie') {
     state.panForm[kind] = target.value;
-    return;
-  }
-  // 单终端 / 套餐里的内联凭证（高级折叠区）
-  if (!state.doc || !isObj(state.doc.sections)) return;
-  if (!isObj(state.doc.sections.pan)) {
-    state.doc.sections.pan = { managed: false, accountIds: [], targets: [], prefsFile: '', entries: [] };
-  }
-  const pan = state.doc.sections.pan;
-  if (kind === 'prefsFile') {
-    pan.prefsFile = String(target.value || '').trim().slice(0, 64);
-    pan.managed = true;
-    markDirty();
-    return;
-  }
-  if (kind === 'entries') {
-    try {
-      const parsed = JSON.parse(target.value || '[]');
-      if (!Array.isArray(parsed)) return;
-      pan.entries = parsed
-        .filter((item) => item && typeof item === 'object' && !Array.isArray(item))
-        .map((item) => ({
-          key: String(item.key == null ? '' : item.key),
-          value: String(item.value == null ? '' : item.value),
-        }));
-      // 有内容就顺手打开「云端接管本节」，少一个「填了却没生效」的坑。
-      if (pan.entries.length || pan.prefsFile) pan.managed = true;
-      markDirty();
-    } catch (_) { /* 半截 JSON：等服务端保存时再报错 */ }
   }
 }
 
@@ -4363,10 +4480,22 @@ function onPanFormInput(target) {
 
 async function savePanManual() {
   const form = state.panForm;
-  const keys = parsePanKeys(form.keys);
-  if (!form.prefsFile) { message('请先填 prefs 文件名（例如 NewWxovFw_preferences.xml）。', 'err'); return; }
-  if (!keys.length) { message('请填至少一个键名（例如 wx_quark_cookie）。', 'err'); return; }
-  if (!form.cookie.trim()) { message('请粘贴 Cookie 值。', 'err'); return; }
+  // 粘的是终端导出的 JSON 时，按里面的键值逐条写（多键网盘只能用这条路）。
+  const imported = importPanExport(form.cookie);
+  let prefsFile = String(form.prefsFile || '').trim();
+  let entries = [];
+  if (imported) {
+    prefsFile = prefsFile || imported.prefsFile;
+    entries = imported.entries;
+  } else {
+    const keys = parsePanKeys(form.keys);
+    if (!prefsFile) { message('请先填 prefs 文件名（例如 NewWxovFw_preferences.xml）。', 'err'); return; }
+    if (!keys.length) { message('请填至少一个键名（例如 wx_quark_cookie）。', 'err'); return; }
+    const value = String(form.cookie || '').trim();
+    if (!value) { message('请粘贴 Cookie 值。', 'err'); return; }
+    entries = keys.map((key) => ({ key, value }));
+  }
+  const editing = !!form.editId;
   try {
     const data = await request('/api/pan', {
       method: 'POST',
@@ -4374,24 +4503,118 @@ async function savePanManual() {
       body: JSON.stringify({
         action: 'save',
         account: {
+          id: form.editId || undefined,
           provider: form.provider,
           label: form.label,
-          prefsFile: form.prefsFile,
-          entries: keys.map((key) => ({ key, value: form.cookie.trim() })),
+          prefsFile,
+          entries,
           status: 'unverified',
         },
       }),
     });
+    const savedId = data.account && data.account.id;
+    const name = (data.account && data.account.label) || '网盘账号';
     state.panForm.cookie = '';
+    state.panForm.editId = '';
+    state.panForm.editLabel = '';
     state.panManualOpen = false;
+    // 存完立刻用网盘自己的接口试一次：用户最关心的就是「这份 Cookie 还能不能用」。
+    const check = savedId ? await runPanCheck(savedId) : null;
     await loadPan(true);
     render();
-    const name = (data.account && data.account.label) || '网盘账号';
-    message('已保存「' + name + '」。到套餐管理 / 终端管理里勾选它即可下发；'
-      + '想确认 Cookie 还能用，点列表里的「校验」。', 'ok');
+    if (check && check.unsupported) {
+      message('已' + (editing ? '更新' : '保存') + '「' + name + '」。该网盘没有云端校验接口，'
+        + '请到「套餐管理 / 终端管理」里勾选它，再到终端上打开一个网盘片源实测。', 'ok');
+    } else if (check && check.ok) {
+      message('已' + (editing ? '更新' : '保存') + '「' + name + '」，测试通过'
+        + (check.nickname ? '，账号：' + check.nickname : '') + '。'
+        + '到套餐管理 / 终端管理里勾选它即可下发。', 'ok');
+    } else {
+      message('已' + (editing ? '更新' : '保存') + '「' + name + '」，但测试没通过：'
+        + ((check && check.message) || '网盘返回未登录')
+        + '\n\n多半是 Cookie 没复制全或已过期，可以点列表里的「编辑」重填，或改用「重新扫码」。', 'err');
+    }
   } catch (error) {
     message('保存失败：' + error.message + hintOf(error), 'err');
   }
+}
+
+/** 用网盘自己的接口验一次 Cookie：返回 {ok, nickname, message, unsupported}。 */
+async function runPanCheck(id) {
+  try {
+    const data = await request('/api/pan', {
+      method: 'POST',
+      write: true,
+      body: JSON.stringify({ action: 'check', id }),
+    });
+    if (data.unsupported) return { unsupported: true, ok: false, message: '' };
+    return {
+      ok: !!data.ok,
+      nickname: data.nickname || '',
+      message: data.message || '',
+    };
+  } catch (error) {
+    return { ok: false, message: error.message };
+  }
+}
+
+/** 编辑已有账号：读出明文、回填表单，保存时带 id 覆盖。 */
+async function editPanAccount(id) {
+  const account = panAccounts().find((item) => item.id === id);
+  if (!account) return;
+  try {
+    const data = await request('/api/pan', {
+      method: 'POST',
+      write: true,
+      body: JSON.stringify({ action: 'reveal', id }),
+    });
+    const full = arr(data.accounts)[0];
+    const entries = arr(full && full.entries).map((item) => ({
+      key: String(item.key || ''), value: String(item.value || ''),
+    }));
+    if (!entries.length) {
+      message('这个账号读不出凭据（可能是旧密钥加密的），请改用「重新扫码」或重填 Cookie。', 'err');
+    }
+    // 每个键值不同时用 JSON 预填，避免「一份值覆盖所有键」把它写坏。
+    const distinct = new Set(entries.map((item) => item.value));
+    const multi = entries.length > 1 && distinct.size > 1;
+    state.panForm = {
+      provider: account.provider,
+      label: account.label || '',
+      prefsFile: account.prefsFile || '',
+      keys: entries.map((item) => item.key).join(','),
+      cookie: multi
+        ? JSON.stringify({ prefsFile: account.prefsFile, entries }, null, 2)
+        : (entries[0] ? entries[0].value : ''),
+      editId: id,
+      editLabel: account.label || id,
+    };
+    state.panManualOpen = true;
+    render();
+    const box = document.querySelector('.pan-manual');
+    if (box && box.scrollIntoView) box.scrollIntoView({ block: 'center' });
+  } catch (error) {
+    message('读取明文失败：' + error.message + hintOf(error), 'err');
+  }
+}
+
+/** 重新扫码刷新已有账号：确认后覆盖这个账号的凭据，不新增条目。 */
+function rescanPanAccount(id) {
+  const account = panAccounts().find((item) => item.id === id);
+  if (!account) return;
+  const meta = providerMeta(account.provider);
+  if (!meta || !meta.qr) {
+    message((meta ? meta.name : '该网盘') + ' 不支持云端扫码，请用「编辑」重填 Cookie。', 'err');
+    editPanAccount(id);
+    return;
+  }
+  state.panForm.provider = account.provider;
+  state.panForm.editId = id;
+  state.panForm.editLabel = account.label || id;
+  state.panForm.label = account.label || '';
+  state.panForm.prefsFile = account.prefsFile || meta.prefsFile || '';
+  state.panManualOpen = false;
+  startPanLogin();
 }
 
 async function savePanLabel(id) {
@@ -4427,23 +4650,17 @@ async function checkPanAccount(id) {
   state.panChecking = id;
   render();
   try {
-    const data = await request('/api/pan', {
-      method: 'POST',
-      write: true,
-      body: JSON.stringify({ action: 'check', id }),
-    });
+    const result = await runPanCheck(id);
     await loadPan(true);
     render();
-    if (data.unsupported) {
+    if (result.unsupported) {
       message('该网盘没有云端校验接口，只能靠终端实测：勾到套餐里、在电视上打开一个网盘片源看看。', 'ok');
-    } else if (data.ok) {
-      message('Cookie 有效' + (data.nickname ? '，账号：' + data.nickname : '') + '。', 'ok');
+    } else if (result.ok) {
+      message('测试通过，Cookie 有效' + (result.nickname ? '，账号：' + result.nickname : '') + '。', 'ok');
     } else {
-      message('Cookie 已失效：' + (data.message || '网盘返回未登录')
-        + '\n\n重新扫码（或重新粘贴 Cookie）即可；失效最常见的原因是手机上退出了该账号。', 'err');
+      message('测试没通过，Cookie 已失效：' + (result.message || '网盘返回未登录')
+        + '\n\n点「编辑」重填，或用「重新扫码」换一份；失效最常见的原因是手机上退出了该账号。', 'err');
     }
-  } catch (error) {
-    message('校验失败：' + error.message + hintOf(error), 'err');
   } finally {
     state.panChecking = '';
     render();
@@ -4475,13 +4692,29 @@ function onPanAction(button) {
   const kind = button.dataset.pan;
   const id = button.dataset.id || '';
   if (kind === 'refresh') { loadPan(true).then(render); return; }
+  if (kind === 'goto-lib') {
+    state.activeTab = 'pan-lib';
+    render();
+    ensureRemoteData('pan-lib').catch(() => null);
+    return;
+  }
   if (kind === 'login-start') { startPanLogin(); return; }
   if (kind === 'login-cancel') { closePanLogin(); return; }
   if (kind === 'manual-toggle') { state.panManualOpen = !state.panManualOpen; render(); return; }
+  if (kind === 'manual-cancel') {
+    state.panForm.editId = '';
+    state.panForm.editLabel = '';
+    state.panForm.cookie = '';
+    state.panManualOpen = false;
+    render();
+    return;
+  }
   if (kind === 'manual-save') { savePanManual(); return; }
   if (kind === 'reveal' || kind === 'hide') { revealPanAccount(id); return; }
   if (kind === 'delete') { deletePanAccount(id); return; }
   if (kind === 'check') { checkPanAccount(id); return; }
+  if (kind === 'edit') { editPanAccount(id); return; }
+  if (kind === 'rescan') { rescanPanAccount(id); return; }
 }
 
 /** 资源库输入：只写模型 + 点亮「未保存」，不重绘（重绘会抢走输入焦点）。 */function onLibraryInput(target) {
@@ -4771,8 +5004,10 @@ function devicePanBlock() {
   }
   const picked = arr(pan.accountIds);
   if (!accounts.length) {
-    html += '<p class="meta">账号库还是空的：到「<b>网盘配置</b>」页扫码（或手工填 Cookie）添加一个，'
-      + '再回来勾选。终端会在初始化 spider 之前把凭证写进 jar 的 prefs，打开影音就是登录状态。</p>';
+    html += '<p class="meta">账号库还是空的：先到「<b>网盘配置</b>」页添加一个网盘账号'
+      + '（夸克/115 可直接扫码，其它手工填 Cookie），再回来这里勾选。</p>'
+      + '<div class="toolbar"><button class="tiny primary" data-pan="goto-lib">去「网盘配置」添加</button>'
+      + '<button class="tiny ghost" data-pan="refresh">刷新账号库</button></div>';
   } else {
     html += '<p class="meta">勾选要下发给这台终端的网盘账号；不同网盘写不同 prefs 文件，可同时勾选。</p>'
       + '<div class="df-multi">' + accounts.map((account) => {
@@ -4800,10 +5035,12 @@ function devicePanBlock() {
 function panInlineHtml(pan) {
   return '<details class="pan-advanced"><summary>高级：直接内联一份凭证（不走账号库）</summary>'
     + '<label class="df-field"><span>prefs 文件名（shared_prefs 目录下）</span>'
-    + '<input type="text" data-pan-input="prefsFile" value="' + esc(pan.prefsFile || '')
+    + '<input type="text" data-pan-input="prefsFile" data-pan-scope="inline" value="'
+    + esc(pan.prefsFile || '')
     + '" placeholder="NewWxovFw_preferences.xml"></label>'
     + '<label class="df-field"><span>键值对 JSON</span>'
-    + '<textarea rows="5" data-pan-input="entries" style="font-family:monospace"'
+    + '<textarea rows="5" data-pan-input="entries" data-pan-scope="inline"'
+    + ' style="font-family:monospace"'
     + ' placeholder="[{&quot;key&quot;:&quot;wx_quark_cookie&quot;,&quot;value&quot;:&quot;...&quot;}]">'
     + esc(JSON.stringify(arr(pan.entries), null, 2)) + '</textarea></label>'
     + '<p class="meta">勾了账号就不用填这里；这里是给「某个 jar 版本要特殊键名」留的后门。'

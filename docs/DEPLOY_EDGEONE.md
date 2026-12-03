@@ -158,6 +158,7 @@ Blob 是 EdgeOne 的分布式对象存储，**免申请**：首次调用 `getSto
 |---|---|
 | `CONFIG_READ_TOKEN` | 读 Token，APK 与编辑器读取配置用；**留空 = 不鉴权，仅限本地调试** |
 | `CONFIG_WRITE_TOKEN` | 写 Token，`PUT` / `rollback` 用；留空则回退到读 Token |
+| `PAN_CRYPTO_KEY` | 可选，**强烈建议设置**。网盘账号库（`/api/pan`）的加密密钥，用于派生 AES-256-GCM 的 key。任意非空字符串都行（会先做 SHA-256 派生，代码不校验长度），建议 `openssl rand -hex 32` 生成 32 字节随机串。留空则退化用「读写令牌」派生——**改令牌会让你已存的 Cookie 全部解不开**（解密失败按「没有这个值」处理，账号静默变空、不报错），所以设了就不要再改。**已经存过账号后再补设这个变量，需要把每个账号重新扫码或重填一次 Cookie。** |
 | `CONFIG_KV_BINDING` | KV 绑定变量名，默认 `PURETV_KV`，与第 1 步控制台填的一致 |
 | `CONFIG_STORAGE` | 可选，`auto`（默认，有 KV 用 KV，否则 Blob）/ `kv` / `blob`。KV 审批期间建议显式写 `blob`，避免日志里反复出现探测失败 |
 | `CONFIG_BLOB_NAMESPACE` | 可选，Blob 命名空间名，默认 `pu_tv_cloud`；不存在时首次写入自动创建 |

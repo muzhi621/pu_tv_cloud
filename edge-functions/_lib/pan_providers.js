@@ -22,7 +22,13 @@ const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
 const TIMEOUT_MS = 12000;
 const MAX_DEBUG = 240;
 
-/** 网盘清单：prefs 文件名与键名是「给 jar 看的」，用户可改，这里只是预设。 */
+/**
+ * 网盘清单：prefs 文件名与键名是「给 jar 看的」，用户可改，这里只是预设。
+ *
+ * - `loginUrl`    手工取 Cookie 时该在哪个网页登录
+ * - `cookieNames` 浏览器 Cookie 里必须出现的关键名（用来帮用户判断有没有复制全）
+ * - `verified`    prefs 键名是否在真机 shared_prefs 里实测确认过；没确认的只能算推测
+ */
 export const PAN_PROVIDERS = [
   {
     id: 'quark',
@@ -30,6 +36,9 @@ export const PAN_PROVIDERS = [
     qr: true,
     prefsFile: 'NewWxovFw_preferences.xml',
     keys: ['wx_quark_cookie'],
+    loginUrl: 'https://pan.quark.cn',
+    cookieNames: '__pus / __puus',
+    verified: true,
     hint: '夸克 App → 右上角「+」→ 扫一扫。',
   },
   {
@@ -38,7 +47,9 @@ export const PAN_PROVIDERS = [
     qr: false,
     prefsFile: 'NewWxovFw_preferences.xml',
     keys: ['wx_uc_cookie'],
-    hint: '暂只支持手工填 Cookie（UC 与夸克同源，可先试夸克的键名）。',
+    loginUrl: 'https://drive.uc.cn',
+    cookieNames: '__pus / __puus',
+    hint: '网页登录 drive.uc.cn 后复制 Cookie。UC 与夸克同源，可先试夸克的键名。',
   },
   {
     id: '115',
@@ -46,7 +57,9 @@ export const PAN_PROVIDERS = [
     qr: true,
     prefsFile: 'NewWxovFw_preferences.xml',
     keys: ['wx_115_cookie'],
-    hint: '115 App → 扫一扫。Cookie 含 UID/CID/SEID/KID 四项。',
+    loginUrl: 'https://115.com',
+    cookieNames: 'UID / CID / SEID / KID',
+    hint: '115 App → 扫一扫。Cookie 里要带 UID / CID / SEID / KID 四项。',
   },
   {
     id: 'baidu',
@@ -55,7 +68,10 @@ export const PAN_PROVIDERS = [
     experimental: true,
     prefsFile: 'com.mystyle.sutv.tv_preferences.xml',
     keys: ['baidu_cookie'],
-    hint: '百度网盘 App → 扫一扫。若扫码后拿不到 Cookie，请改用手工填写 BDUSS。',
+    loginUrl: 'https://pan.baidu.com',
+    cookieNames: 'BDUSS / STOKEN',
+    verified: true,
+    hint: '百度网盘 App → 扫一扫。扫码拿不到就手工填 BDUSS（网页登录后 F12 复制）。',
   },
   {
     id: 'aliyun',
@@ -63,7 +79,10 @@ export const PAN_PROVIDERS = [
     qr: false,
     prefsFile: 'NewWxovFw_preferences.xml',
     keys: ['wx_ali_cookie'],
-    hint: '阿里云盘的登录态是 token，jar 期望的键名需按实际导出填写。',
+    loginUrl: 'https://www.alipan.com',
+    cookieNames: '',
+    hint: '阿里云盘的登录态是 token，不是 Cookie：网页登录后在 F12 → Application → '
+      + 'Local Storage 里找 token，整段贴进来。键名按实际导出填。',
   },
   {
     id: '123pan',
@@ -71,15 +90,20 @@ export const PAN_PROVIDERS = [
     qr: false,
     prefsFile: 'NewWxovFw_preferences.xml',
     keys: ['wx_123_cookie'],
-    hint: '手工填 Cookie。',
+    loginUrl: 'https://www.123pan.com',
+    cookieNames: '',
+    hint: '网页登录 www.123pan.com 后复制 Cookie。',
   },
   {
     id: 'xunlei',
     name: '迅雷网盘',
     qr: false,
     prefsFile: 'NewWxovFw_preferences.xml',
-    keys: ['thunder_cookie'],
-    hint: '手工填 Cookie。',
+    keys: ['thunderCfg'],
+    loginUrl: 'https://pan.xunlei.com',
+    cookieNames: '',
+    hint: '实测 jar 在 NewWxovFw_preferences.xml 里用的是 thunderCfg（一段 JSON，'
+      + '不是普通 Cookie 串）。建议直接用终端诊断页「导出网盘凭证」拿现成的值。',
   },
   {
     id: 'tianyi',
@@ -87,15 +111,21 @@ export const PAN_PROVIDERS = [
     qr: false,
     prefsFile: 'NewWxovFw_preferences.xml',
     keys: ['wx_ty_cookie'],
-    hint: '手工填 Cookie。',
+    loginUrl: 'https://cloud.189.cn',
+    cookieNames: '',
+    hint: '网页登录 cloud.189.cn 后复制 Cookie。',
   },
   {
     id: 'guazi',
     name: '瓜子网盘',
     qr: false,
     prefsFile: 'com.mystyle.sutv.tv_preferences.xml',
-    keys: ['wex_guazi_cookie'],
-    hint: '手工填 Cookie。',
+    keys: ['wex_guazi_token', 'wex_guazi_device_id', 'wex_guazi_device_key', 'wex_guazi_token_id'],
+    loginUrl: '',
+    cookieNames: '',
+    verified: true,
+    hint: '实测是 wex_guazi_* 一组键，各键的值不一样。用「编辑/终端导出 JSON」逐键填写，'
+      + '别把同一个值写进 5 个键。',
   },
   {
     id: 'custom',
@@ -103,6 +133,8 @@ export const PAN_PROVIDERS = [
     qr: false,
     prefsFile: '',
     keys: [],
+    loginUrl: '',
+    cookieNames: '',
     hint: '任意 prefs 文件名与键名，按 jar 实际读取的来填。',
   },
 ];
@@ -268,8 +300,12 @@ async function quarkValidate(cookie) {
 }
 
 async function quarkPoll(session) {
+  // `client_id` 必须带：少了它夸克认不出这个 token，恒返回 50004002「Token Not Found」，
+  // 表现出来就是「手机上明明扫了，页面一直等待扫码」。带上才是正常的
+  // 50004001「Query result is empty」（尚未扫码）。
   const res = await request(
-    `https://uop.quark.cn/cas/ajax/getServiceTicketByQrcodeToken?token=${encodeURIComponent(session.token)}`,
+    'https://uop.quark.cn/cas/ajax/getServiceTicketByQrcodeToken'
+      + `?token=${encodeURIComponent(session.token)}&client_id=532`,
     { headers: { Referer: 'https://pan.quark.cn/' } },
   );
   const json = res.json || {};
@@ -293,7 +329,14 @@ async function quarkPoll(session) {
       debug: exchange.debug,
     };
   }
-  if (json.status === 50004002) return { status: 'wait' };
+  // token 已不存在（过期或被消费）：直接判失效，别让它无限转圈。
+  if (json.status === 50004002) {
+    return {
+      status: 'expired',
+      message: '二维码已失效，请关闭后重新点「扫码登录」',
+      debug: [{ step: 'poll', status: res.status, body: snippet(res.text) }],
+    };
+  }
   return { status: 'wait', debug: [{ step: 'poll', status: res.status, body: snippet(res.text) }] };
 }
 

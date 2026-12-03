@@ -3646,6 +3646,76 @@ test('网盘账号库：加密存储、脱敏、引用展开与下发链路', as
     assert.equal(again.status, 404);
   });
 
+  await t.test('save 带 id 时覆盖原账号（编辑重设），不新增条目', async () => {
+    const created = await json(await post({
+      action: 'save',
+      account: {
+        provider: 'quark',
+        label: '编辑前',
+        prefsFile: 'NewWxovFw_preferences.xml',
+        entries: [{ key: 'wx_quark_cookie', value: 'v1' }],
+      },
+    }));
+    const id = created.account.id;
+    const before = await json(await list());
+
+    const updated = await json(await post({
+      action: 'save',
+      account: {
+        id,
+        provider: 'quark',
+        label: '编辑后',
+        prefsFile: 'NewWxovFw_preferences.xml',
+        entries: [{ key: 'wx_quark_cookie', value: 'v2' }],
+      },
+    }));
+    assert.equal(updated.account.id, id, '编辑必须原地更新，id 不能变');
+
+    const after = await json(await list());
+    assert.equal(after.accounts.length, before.accounts.length, '编辑不能新增一条');
+    assert.equal(after.accounts.find((item) => item.id === id).label, '编辑后');
+
+    const revealed = await json(await post({ action: 'reveal', id }));
+    assert.equal(revealed.accounts[0].entries[0].value, 'v2', '凭据要真的被替换');
+
+    await post({ action: 'delete', id });
+  });
+
+  await t.test('夸克轮询必带 client_id；Token Not Found 直接判失效', async () => {
+    const savedFetch = globalThis.fetch;
+    let pollUrl = '';
+    let pollBody = { status: 50004001, message: 'Query result is empty' };
+    const jsonRes = (payload) => new Response(JSON.stringify(payload), {
+      status: 200, headers: { 'content-type': 'application/json' },
+    });
+    globalThis.fetch = async (url) => {
+      const href = String(url);
+      if (href.includes('getTokenForQrcodeLogin')) {
+        return jsonRes({ status: 2000000, data: { members: { token: 'TK1' } } });
+      }
+      if (href.includes('getServiceTicketByQrcodeToken')) {
+        pollUrl = href;
+        return jsonRes(pollBody);
+      }
+      return jsonRes({});
+    };
+    try {
+      const started = await json(await post({ action: 'login-start', provider: 'quark' }));
+      assert.ok(started.sessionId, '要先拿到扫码会话');
+
+      const waiting = await json(await post({ action: 'login-poll', sessionId: started.sessionId }));
+      assert.equal(waiting.status, 'wait');
+      // 漏了 client_id 时夸克恒返回 50004002 Token Not Found，表现就是「扫了也一直等」。
+      assert.match(pollUrl, /[?&]client_id=532(&|$)/, '轮询必须带 client_id=532');
+
+      pollBody = { status: 50004002, message: 'Token Not Found' };
+      const expired = await json(await post({ action: 'login-poll', sessionId: started.sessionId }));
+      assert.equal(expired.status, 'expired', 'token 已失效要停下，不能无限等待');
+    } finally {
+      globalThis.fetch = savedFetch;
+    }
+  });
+
   await t.test('账号数量与文件名白名单', async () => {
     const bad = await post({
       action: 'save',

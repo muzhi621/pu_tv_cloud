@@ -66,6 +66,10 @@ function listView(library) {
       prefsFile: item.prefsFile,
       keys: item.keys,
       hint: item.hint,
+      // 手工填写的教程要用：在哪登录、Cookie 里该看到哪些名字、键名是否实测过。
+      loginUrl: item.loginUrl || '',
+      cookieNames: item.cookieNames || '',
+      verified: !!item.verified,
     })),
     maxAccounts: MAX_PAN_ACCOUNTS,
     crypto: cryptoMode(),
@@ -187,6 +191,8 @@ export async function onRequestPost(context) {
         keys: Array.isArray(body.keys) && body.keys.length
           ? body.keys.map((key) => String(key)).slice(0, 6)
           : meta.keys,
+        // 带上 accountId 表示「刷新已有账号的 Cookie」，而不是新建一条。
+        accountId: String(body.accountId || '').trim(),
         label: String(body.label || '').trim(),
         expiresAt,
         createdAt: new Date().toISOString(),
@@ -228,36 +234,53 @@ export async function onRequestPost(context) {
       // 值就是 Cookie 串本身：jar 只认这个，写别的形式它读不出来。
       const entries = (stored.keys && stored.keys.length ? stored.keys : ['cookie'])
         .map((key) => ({ key, value: result.cookie }));
+      let savedId = stored.accountId || '';
+      let updated = false;
       const { library } = await mutateLibrary(env, async (current) => {
         current.accounts = Array.isArray(current.accounts) ? current.accounts : [];
+        const index = savedId ? current.accounts.findIndex((item) => item.id === savedId) : -1;
+        // 「重新扫码」时原账号可能已被删掉，那就退化成新建，不要报错。
+        if (savedId && index < 0) savedId = '';
+        const previous = index >= 0 ? current.accounts[index] : null;
         const taken = new Set(current.accounts.map((item) => item.id));
-        const id2 = newPanAccountId(taken);
         const { doc, warnings } = await normalizePanLibrary(env, {
           accounts: [{
-            id: id2,
+            id: savedId || newPanAccountId(taken),
             provider: stored.provider,
-            label: stored.label || `${(meta && meta.name) || stored.provider}（扫码）`,
-            prefsFile: stored.prefsFile || (meta && meta.prefsFile) || '',
+            // 刷新 Cookie 时保留用户起的名字与写入位置，只换凭据。
+            label: (previous && previous.label)
+              || stored.label || `${(meta && meta.name) || stored.provider}（扫码）`,
+            prefsFile: (previous && previous.prefsFile)
+              || stored.prefsFile || (meta && meta.prefsFile) || '',
             entries,
             nickname: result.nickname || '',
             status: result.verified ? 'ok' : 'unverified',
             statusMessage: result.message || '',
             verifiedAt: result.verified ? new Date().toISOString() : '',
+            createdAt: previous && previous.createdAt,
           }],
         });
         const account = doc.accounts[0];
         if (!account) {
           throw new ConfigError(`扫码成功但建号失败：${warnings.join('；') || 'prefs 文件名不合法'}`);
         }
-        current.accounts.push(account);
+        account.updatedAt = new Date().toISOString();
+        if (index >= 0) {
+          current.accounts[index] = account;
+          updated = true;
+        } else {
+          current.accounts.push(account);
+        }
+        savedId = account.id;
         return current;
       });
-      const created = library.accounts[library.accounts.length - 1];
+      const saved = (library.accounts || []).find((item) => item.id === savedId);
       return send({
         env, request, status: 200,
         body: {
           status: 'confirmed',
-          account: maskPanLibrary({ accounts: [created] }).accounts[0],
+          account: saved ? maskPanLibrary({ accounts: [saved] }).accounts[0] : null,
+          updated,
           revision: library.revision,
           message: result.message || '',
           debug: result.debug || [],

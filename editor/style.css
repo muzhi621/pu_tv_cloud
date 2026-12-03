@@ -723,3 +723,25 @@ body.login-page #toast { display: none; }
 }
 .pan-actions { display: flex; gap: 4px; flex-wrap: wrap; }
 .pan-reveal textarea { resize: vertical; }
+/* 扫描/轮询状态最近一次返回，常驻显示，别再折叠起来。 */
+.pan-trace { font-family: monospace; font-size: 12px; word-break: break-all; opacity: .8; }
+/* 手工填写教程：一屏内可扫完的折叠块。 */
+.pan-guide-box {
+  padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius-md);
+  background: color-mix(in oklch, var(--foreground) 3%, transparent);
+}
+.pan-guide-title { margin: 0 0 6px; font-weight: 600; font-size: 13px; }
+.pan-guide { font-size: 13px; margin: 4px 0; }
+.pan-guide summary { cursor: pointer; font-weight: 500; padding: 2px 0; }
+.pan-guide p, .pan-guide li { font-size: 12.5px; line-height: 1.6; color: var(--muted-foreground); }
+.pan-guide ul, .pan-guide ol { margin: 4px 0 8px; padding-left: 20px; }
+.pan-guide code {
+  padding: 1px 4px; border-radius: 4px; font-size: 12px;
+  background: color-mix(in oklch, var(--foreground) 8%, transparent);
+}
+.pan-edit-note {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding: 8px 10px; border-radius: var(--radius-md); font-size: 13px;
+  border: 1px solid var(--warning-border, #d9a441);
+  background: color-mix(in oklch, #d9a441 12%, transparent);
+}

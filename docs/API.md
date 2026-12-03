@@ -727,6 +727,12 @@ GitHub，终端只请求自己的域名（和拉配置同一个域名，一定�
   Cookie，也不会被资源库的 revision 冲突牵连。
 - 值以 **AES-256-GCM** 加密（`v1:<iv>:<ct>`），密钥由 `PAN_CRYPTO_KEY` 派生，
   未配置时用读写令牌派生；运行时不支持 WebCrypto 时退化为 base64 并降级提示。
+  - 「派生」= `SHA-256("sutv-pan|" + PAN_CRYPTO_KEY)`，所以该变量**任意非空字符串**即可
+    （建议 `openssl rand -hex 32`），代码不校验长度。
+  - **设了就不要再改**：密钥变了，`unseal` 解密失败会返回空串，账号的 entries 被丢弃，
+    表现为「账号还在但下发是空的」且不报错。已有账号时补设该变量需要重新扫码/重填 Cookie。
+  - 响应里的 `crypto` 字段可确认是否真加密：`aes-256-gcm` 正常，`base64` 说明运行时
+    没有 WebCrypto（此时 Cookie 等同明文，`PAN_CRYPTO_KEY` 不起作用）。
 - 默认列表**脱敏**：只回 `entries[].key` 与 `length`。明文只在显式 `reveal` 时返回。
 
 ### POST 的 action
@@ -738,8 +744,8 @@ GitHub，终端只请求自己的域名（和拉配置同一个域名，一定�
 | `delete` | `{id}` | 删账号，返回 `affectedDevices`（引用它的终端台数） |
 | `reveal` | `{id?}` | 取明文键值（管理员核对/迁移）；不传 `id` 返回全部 |
 | `check` | `{id}` | 用网盘自己的接口校验 Cookie：夸克/115/百度可判定，其它返回 `unsupported` |
-| `login-start` | `{provider,label?,prefsFile?,keys?}` | 返回 `{sessionId, qr:{type,content|url}, tip, debug}` |
-| `login-poll` | `{sessionId}` | 返回 `{status:wait\|scanned\|confirmed\|expired\|error}`；`confirmed` 时自动建号并回 `account` |
+| `login-start` | `{provider,label?,prefsFile?,keys?,accountId?}` | 返回 `{sessionId, qr:{type,content|url}, tip, debug}`；带 `accountId` 表示「重新扫码刷新该账号」 |
+| `login-poll` | `{sessionId}` | 返回 `{status:wait\|scanned\|confirmed\|expired\|error}`；`confirmed` 时写库并回 `account` + `updated`（`true`=覆盖原账号，`false`=新建） |
 | `cancel` | `{sessionId}` | 放弃本次扫码 |
 
 扫码会话存 `pan_login_<id>`，10 分钟过期；`login-start` 时就把 `prefsFile` / `keys`
@@ -749,7 +755,7 @@ GitHub，终端只请求自己的域名（和拉配置同一个域名，一定�
 
 | provider | 扫码 | 拿到的凭据 | 备注 |
 |---|---|---|---|
-| `quark` | ✅ | CAS 登录态 Cookie | `getTokenForQrcodeLogin` → `getServiceTicketByQrcodeToken` → `cas/login?st=` 收 Cookie |
+| `quark` | ✅ | CAS 登录态 Cookie | `getTokenForQrcodeLogin` → `getServiceTicketByQrcodeToken` → `cas/login?st=` 收 Cookie。**轮询必须带 `client_id=532`**：漏了会恒返回 `50004002 Token Not Found`，表象是「扫码后一直等待」 |
 | `115` | ✅ | `UID/CID/SEID/KID` | `qrcodeapi.115.com` 取 token → `passportapi…/check/sso` 轮询并收 Cookie |
 | `baidu` | ⚠️ 实验 | `BDUSS` | 轮询通道对非浏览器来源常超时，超时按「未扫码」处理 |
 | 其它 | ❌ | — | 登录态是 token 而非 Cookie，与 jar 期望不一致，只提供手工填写 |
