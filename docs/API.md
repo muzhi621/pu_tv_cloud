@@ -58,6 +58,8 @@ EdgeOne 版还接受**编辑器会话令牌**（`POST /api/auth/login` 返回，
 | POST | `/api/update/apk` | write | **仅 EdgeOne** | 在线更新版本库：签发 APK 直传地址 / 完工校验 / 删除上传 |
 | GET | `/api/update/apk` | **无需鉴权** | **仅 EdgeOne** | 按 key 流式下载安装包（终端装包用） |
 | POST | `/api/auth/login` | **无需鉴权** | **仅 EdgeOne** | 编辑器管理员登录：`{username, password}` → `{token, user, expiresAt, base}`（会话令牌） |
+| GET | `/api/pan` | read | **仅 EdgeOne** | 网盘账号库（默认脱敏：只回键名与长度）；`?reveal=1` 才回明文；附网盘清单与加密方式 |
+| POST | `/api/pan` | write | **仅 EdgeOne** | 网盘账号增删改 + 云端扫码登录（`save` / `rename` / `delete` / `reveal` / `check` / `login-start` / `login-poll` / `cancel`） |
 | GET | `/api/auth/status` | **无需鉴权** | **仅 EdgeOne** | 登录页探测服务端有没有配置账号（`{initialized, source}`） |
 | GET | `/api/auth/session` | 会话 | **仅 EdgeOne** | 校验已保存的会话是否仍有效（刷新页面免重新登录） |
 | POST | `/api/auth/password` | 会话或 write | **仅 EdgeOne** | 修改管理员密码（需当前密码）；改完全部会话失效 |
@@ -715,6 +717,63 @@ GitHub，终端只请求自己的域名（和拉配置同一个域名，一定�
 
 配置里引用上传的包时，`sections.update.downloads[abi]` 填
 `https://<配置域名>/api/update/apk?key=<urlencode(key)>`——编辑器选版本时自动展开。
+
+## GET / POST /api/pan（仅 EdgeOne）
+
+**网盘账号库**：把各网盘的登录态（Cookie）集中存在云端，套餐与终端只保存
+`pn_xxxxxxxx` 引用。换 Cookie 不用改设备文档，也不用发新版本。
+
+- 存储键 `pan_current`，与资源库/套餐库平级但**独立**：保存资源库不会顺手重写
+  Cookie，也不会被资源库的 revision 冲突牵连。
+- 值以 **AES-256-GCM** 加密（`v1:<iv>:<ct>`），密钥由 `PAN_CRYPTO_KEY` 派生，
+  未配置时用读写令牌派生；运行时不支持 WebCrypto 时退化为 base64 并降级提示。
+- 默认列表**脱敏**：只回 `entries[].key` 与 `length`。明文只在显式 `reveal` 时返回。
+
+### POST 的 action
+
+| action | body | 说明 |
+|---|---|---|
+| `save` | `{account:{provider,label,prefsFile,entries:[{key,value}],status?}}` | 新增或按 `id` 更新；`value` 传明文，服务端加密后落盘 |
+| `rename` | `{id,label}` | 只改显示名，不动凭据 |
+| `delete` | `{id}` | 删账号，返回 `affectedDevices`（引用它的终端台数） |
+| `reveal` | `{id?}` | 取明文键值（管理员核对/迁移）；不传 `id` 返回全部 |
+| `check` | `{id}` | 用网盘自己的接口校验 Cookie：夸克/115/百度可判定，其它返回 `unsupported` |
+| `login-start` | `{provider,label?,prefsFile?,keys?}` | 返回 `{sessionId, qr:{type,content|url}, tip, debug}` |
+| `login-poll` | `{sessionId}` | 返回 `{status:wait\|scanned\|confirmed\|expired\|error}`；`confirmed` 时自动建号并回 `account` |
+| `cancel` | `{sessionId}` | 放弃本次扫码 |
+
+扫码会话存 `pan_login_<id>`，10 分钟过期；`login-start` 时就把 `prefsFile` / `keys`
+定下来，`login-poll` 只负责拿 Cookie，不依赖前端再传参。
+
+### 支持云端扫码的网盘（2026-12 实测）
+
+| provider | 扫码 | 拿到的凭据 | 备注 |
+|---|---|---|---|
+| `quark` | ✅ | CAS 登录态 Cookie | `getTokenForQrcodeLogin` → `getServiceTicketByQrcodeToken` → `cas/login?st=` 收 Cookie |
+| `115` | ✅ | `UID/CID/SEID/KID` | `qrcodeapi.115.com` 取 token → `passportapi…/check/sso` 轮询并收 Cookie |
+| `baidu` | ⚠️ 实验 | `BDUSS` | 轮询通道对非浏览器来源常超时，超时按「未扫码」处理 |
+| 其它 | ❌ | — | 登录态是 token 而非 Cookie，与 jar 期望不一致，只提供手工填写 |
+
+每个流程都会回 `debug:[{step,status,body}]`（截断 240 字符），编辑器在扫码弹窗里
+展示，接口变动时能直接看出是网盘改了还是我们错了。
+
+### 与 `sections.pan` 的关系
+
+`GET /api/config` 会把 `pan.accountIds` 展开成 `targets`：
+
+```json
+{ "managed": true,
+  "accountIds": ["pn_1a2b3c4d"],
+  "targets": [{ "prefsFile": "NewWxovFw_preferences.xml",
+                "entries": [{ "key": "wx_quark_cookie", "value": "…" }] }],
+  "prefsFile": "NewWxovFw_preferences.xml",
+  "entries": [{ "key": "wx_quark_cookie", "value": "…" }] }
+```
+
+- 合并顺序：内联 `targets` / 老格式 `prefsFile+entries` → 引用的账号库条目，
+  **账号库赢**（否则设备文档里的旧 Cookie 会一直盖住新值）。
+- `prefsFile` / `entries` 是兼容字段，回填**第一个** target：v3.0.67 及更早的客户端
+  只认这两个字段，因此新老终端能共用同一份配置（老终端只拿到第一个网盘）。
 
 ## 编辑器账号与会话（仅 EdgeOne）
 

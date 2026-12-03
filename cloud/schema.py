@@ -111,8 +111,21 @@ MAX_PAN_VALUE_LEN = 8192
 # 免得编辑器一个笔误变成「往任意路径写文件」。
 _PAN_PREFS_FILE_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,60}\.xml$")
 _PAN_KEY_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,80}$")
+# 网盘账号库引用：设备只存 pn_xxxxxxxx，账号本体（Cookie）在 pan_current 里。
+MAX_PAN_ACCOUNTS = 20
+MAX_PAN_TARGETS = 8
+_PAN_ACCOUNT_ID_RE = re.compile(r"^pn_[0-9a-f]{8}$")
 
-DEFAULT_PAN: dict = {"managed": False, "prefsFile": "", "entries": []}
+DEFAULT_PAN: dict = {
+    "managed": False,
+    # 引用全局网盘账号库（pn_xxxxxxxx）
+    "accountIds": [],
+    # 展开产物 / 内联：按 prefs 文件名分组的键值对
+    "targets": [],
+    # 兼容字段：等价于只有一个 target 的老格式
+    "prefsFile": "",
+    "entries": [],
+}
 
 
 
@@ -921,51 +934,91 @@ def _normalize_request_headers(value: Any, warnings: list[str], field: str) -> d
     return out
 
 
+def _pan_entries(raw, warnings: list[str], field: str = "pan.entries") -> list[dict]:
+    """校验一组 [{key,value}]（结构 + 安全），语义交给使用者。"""
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ConfigError("%s 必须是数组" % field)
+    entries: list[dict] = []
+    if len(raw) > MAX_PAN_ENTRIES:
+        warnings.append("%s: 超过 %d 条上限，已截断" % (field, MAX_PAN_ENTRIES))
+    for index, item in enumerate(raw[:MAX_PAN_ENTRIES]):
+        if not isinstance(item, dict):
+            warnings.append("%s[%d]: 必须是对象，已忽略" % (field, index))
+            continue
+        key = _str(item.get("key"), "", "%s[%d].key" % (field, index), MAX_PAN_KEY_LEN)
+        if not key:
+            warnings.append("%s[%d]: 缺少 key，已忽略" % (field, index))
+            continue
+        if not _PAN_KEY_RE.match(key):
+            warnings.append("%s[%d].key: 只允许字母数字与 _ . -，已忽略" % (field, index))
+            continue
+        # Cookie 偶尔带换行/制表符：SharedPreferences 存得下，但回填到 HTTP 头
+        # 就是 CRLF 注入面，这里统一清掉控制字符。
+        raw_value = item.get("value")
+        value = "" if raw_value is None else str(raw_value)
+        value = _CONTROL_CHARS_RE.sub("", value).strip()[:MAX_PAN_VALUE_LEN]
+        entries.append({"key": key, "value": value})
+    return entries
+
+
 def normalize_pan(part: dict, warnings: list[str]) -> dict:
-    """网盘凭证节：prefs 文件名 + 键值对，客户端据此写回 jar 的 SharedPreferences。
+    """网盘凭证节：账号引用 + 内联目标 + 兼容的单目标老格式。
 
     刻意不校验「这个键是不是某网盘的 Cookie」——那是 jar 的私有实现，
     换一个 jar 就换一套键名。云端只做结构与安全校验，语义交给使用者，
     这样同一套契约既能下发夸克，也能下发后续任何网盘。
+
+    FC 版没有全局网盘账号库，`accountIds` 只保留、不展开；EdgeOne 版由
+    expandPan 解析成 targets 后下发。
     """
     base = copy.deepcopy(DEFAULT_PAN)
     base["managed"] = _bool(part.get("managed"), False, "pan.managed")
+
+    raw_ids = part.get("accountIds")
+    if raw_ids is not None and not isinstance(raw_ids, list):
+        raise ConfigError("pan.accountIds 必须是数组")
+    ids: list[str] = []
+    for item in raw_ids or []:
+        value = "" if item is None else str(item).strip()
+        if not _PAN_ACCOUNT_ID_RE.match(value):
+            warnings.append("pan.accountIds: 忽略格式非法的账号 id %s" % value)
+            continue
+        if value not in ids:
+            ids.append(value)
+        if len(ids) >= MAX_PAN_ACCOUNTS:
+            break
+    base["accountIds"] = ids
+
+    raw_targets = part.get("targets")
+    if raw_targets is not None and not isinstance(raw_targets, list):
+        raise ConfigError("pan.targets 必须是数组")
+    targets: list[dict] = []
+    for index, item in enumerate((raw_targets or [])[:MAX_PAN_TARGETS]):
+        if not isinstance(item, dict):
+            warnings.append("pan.targets[%d]: 必须是对象，已忽略" % index)
+            continue
+        prefs = _str(item.get("prefsFile"), "", "pan.targets[%d].prefsFile" % index, 64)
+        if not prefs or not _PAN_PREFS_FILE_RE.match(prefs):
+            warnings.append("pan.targets[%d].prefsFile: 只接受 shared_prefs 目录下的 .xml 文件名，已忽略" % index)
+            continue
+        targets.append({
+            "prefsFile": prefs,
+            "entries": _pan_entries(item.get("entries"), warnings, "pan.targets[%d].entries" % index),
+        })
+    base["targets"] = targets
 
     prefs = _str(part.get("prefsFile"), "", "pan.prefsFile", 64)
     if prefs and not _PAN_PREFS_FILE_RE.match(prefs):
         warnings.append("pan.prefsFile: 只接受 shared_prefs 目录下的 .xml 文件名，已忽略")
         prefs = ""
     base["prefsFile"] = prefs
+    base["entries"] = _pan_entries(part.get("entries"), warnings)
 
-    raw_entries = part.get("entries")
-    entries: list[dict] = []
-    if isinstance(raw_entries, list):
-        if len(raw_entries) > MAX_PAN_ENTRIES:
-            warnings.append("pan.entries: 超过 %d 条上限，已截断" % MAX_PAN_ENTRIES)
-        for index, item in enumerate(raw_entries[:MAX_PAN_ENTRIES]):
-            if not isinstance(item, dict):
-                warnings.append("pan.entries[%d]: 必须是对象，已忽略" % index)
-                continue
-            key = _str(item.get("key"), "", "pan.entries[%d].key" % index, MAX_PAN_KEY_LEN)
-            if not key:
-                warnings.append("pan.entries[%d]: 缺少 key，已忽略" % index)
-                continue
-            if not _PAN_KEY_RE.match(key):
-                warnings.append(
-                    "pan.entries[%d].key: 只允许字母数字与 _ . -，已忽略" % index)
-                continue
-            # Cookie 偶尔带换行/制表符：SharedPreferences 存得下，但回填到 HTTP 头
-            # 就是 CRLF 注入面，这里统一清掉控制字符。
-            raw_value = item.get("value")
-            value = "" if raw_value is None else str(raw_value)
-            value = _CONTROL_CHARS_RE.sub("", value).strip()[:MAX_PAN_VALUE_LEN]
-            entries.append({"key": key, "value": value})
-    elif raw_entries is not None:
-        raise ConfigError("pan.entries 必须是数组")
-    base["entries"] = entries
-
-    if base["managed"] and not (base["prefsFile"] and base["entries"]):
-        warnings.append("pan: managed 为 true 但缺少 prefsFile 或 entries，终端会忽略该节")
+    has_content = bool(ids or targets or (base["prefsFile"] and base["entries"]))
+    if base["managed"] and not has_content:
+        warnings.append("pan: managed 为 true 但没有任何账号引用或键值对，终端会忽略该节")
     return base
 
 
@@ -1304,6 +1357,55 @@ def expand_iptv_channels(sections: dict, library: dict | None = None) -> dict:
             break
     iptv["groups"] = groups
     return result
+
+
+def expand_pan(sections: dict, pan_library: dict | None = None) -> dict:
+    """网盘凭证展开：把 accountIds 解析成「prefs 文件 → 键值对」。
+
+    合并顺序（后者覆盖前者）：内联 targets / 老格式 → 引用的账号库条目。
+    账号库是唯一真源，必须赢过设备文档里的旧快照，否则新 Cookie 永远被旧值盖住。
+
+    同时回填 prefsFile/entries = 第一个目标：v3.0.67 及更早的客户端只认这两个字段，
+    新老终端因此能共用同一份配置（老终端只拿到第一个网盘，属可接受降级）。
+    """
+    pan = sections.get("pan") if isinstance(sections, dict) else None
+    if not isinstance(pan, dict):
+        return sections
+    out = copy.deepcopy(sections)
+    accounts = (pan_library or {}).get("accounts") or []
+    by_file: dict[str, list[dict]] = {}
+
+    def add_target(prefs_file: Any, entries: Any) -> None:
+        if not prefs_file or not isinstance(entries, list) or not entries:
+            return
+        bucket = by_file.setdefault(str(prefs_file), [])
+        for item in entries:
+            if not isinstance(item, dict) or not item.get("key"):
+                continue
+            value = "" if item.get("value") is None else str(item.get("value"))
+            hit = next((x for x in bucket if x["key"] == item["key"]), None)
+            if hit:
+                hit["value"] = value
+            else:
+                bucket.append({"key": str(item["key"]), "value": value})
+
+    for target in pan.get("targets") or []:
+        if isinstance(target, dict):
+            add_target(target.get("prefsFile"), target.get("entries"))
+    if pan.get("prefsFile") and isinstance(pan.get("entries"), list):
+        add_target(pan.get("prefsFile"), pan.get("entries"))
+    for account_id in pan.get("accountIds") or []:
+        account = next(
+            (x for x in accounts if isinstance(x, dict) and x.get("id") == account_id), None)
+        if account:
+            add_target(account.get("prefsFile"), account.get("entries"))
+
+    targets = [{"prefsFile": name, "entries": items} for name, items in by_file.items()]
+    pan_out = out["pan"]
+    pan_out["targets"] = targets
+    pan_out["prefsFile"] = targets[0]["prefsFile"] if targets else ""
+    pan_out["entries"] = targets[0]["entries"] if targets else []
+    return out
 
 
 # ---------------- 全局资源库：校验与规范化 ----------------

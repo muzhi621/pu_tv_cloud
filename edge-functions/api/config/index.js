@@ -4,11 +4,13 @@ import {
   viewDocument,
 } from '../../_lib/contract.js';
 import { applyBoundBundle } from '../../_lib/bundle.js';
+import { openPanLibrary } from '../../_lib/pan.js';
 import {
   deviceScope, handle, HttpError, optionsHandler, readJsonBody, requireAuth, send,
 } from '../../_lib/http.js';
 import {
-  isBlocked, markPushed, read, readBundles, readLibrary, touchDevice, updateDevice, write,
+  isBlocked, markPushed, read, readBundles, readLibrary, readPanLibrary, touchDevice,
+  updateDevice, write,
 } from '../../_lib/storage.js';
 
 export const onRequestOptions = optionsHandler;
@@ -36,6 +38,21 @@ async function safeReadLibrary(env) {
 async function safeReadBundles(env) {
   try {
     return await readBundles(env);
+  } catch (_) {
+    return null;
+  }
+}
+
+/**
+ * 读网盘账号库并解密（终端要拿到能直接写进 prefs 的明文）。
+ *
+ * 失败一律退化成「没有账号」：网盘凭证拿不到最多是不能播网盘片源，
+ * 不能因此让整份配置 500、连 IPTV 都看不了。
+ */
+async function safeReadPanLibrary(env) {
+  try {
+    const library = await readPanLibrary(env);
+    return await openPanLibrary(env, library);
   } catch (_) {
     return null;
   }
@@ -105,7 +122,9 @@ export async function onRequestGet(context) {
     // 设备文档与全局资源库互不依赖，并发读：终端每 3 分钟心跳一次，两次 KV
     // 往返串行会直接叠加到首屏延迟。library 读到后透传给 catchUp/viewDocument，
     // 避免下游重复读取。
-    const [document0, library] = await Promise.all([read(env, id), safeReadLibrary(env)]);
+    const [document0, library, panLibrary] = await Promise.all([
+      read(env, id), safeReadLibrary(env), safeReadPanLibrary(env),
+    ]);
     // 每次成功拉取即视为「上线」，不额外做心跳请求。
     let item = id ? await touchDevice(env, id, meta) : null;
     // 新设备首次上线：有默认套餐就直接绑定，终端首帧即拿到完整内容。
@@ -131,7 +150,7 @@ export async function onRequestGet(context) {
     }
     // 编辑器要编辑套餐库，带 ?withPackages=1 才返回完整频道；终端只拿展开后的
     // channels + 套餐元数据，避免 15 分钟一次的心跳重复传几百 KB。
-    const view = viewDocument(document, url.searchParams.get('withPackages') === '1', library);
+    const view = viewDocument(document, url.searchParams.get('withPackages') === '1', library, panLibrary);
     return send({
       env, request, status: 200, body: view, document,
       headers: id ? { 'X-Device-Id': id } : {},

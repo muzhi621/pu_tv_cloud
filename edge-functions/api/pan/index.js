@@ -1,0 +1,366 @@
+/**
+ * GET/POST /api/pan —— 网盘账号库与云端扫码登录。
+ *
+ * 为什么要这个接口：网盘 Cookie 是「一次登录、多处使用」的凭据。以前只能在某台
+ * 电视上扫码、再把导出的 JSON 粘进编辑器，每换一台设备就要重来一次；现在云端
+ * 直接扫一次，账号存进库，套餐/终端按 id 引用，换 Cookie 也不用改设备文档。
+ *
+ * GET  列表（默认脱敏：只回键名与长度，不回值）
+ * POST action:
+ *   save         新增/更新一个账号（值由服务端加密后落盘）
+ *   delete       删除账号
+ *   reveal       取某个账号的明文键值（管理员核对/迁移用）
+ *   login-start  发起扫码，返回二维码内容/图片与 sessionId
+ *   login-poll   轮询扫码状态；确认后自动建号
+ *   cancel       放弃本次扫码
+ *   check        用网盘自己的接口校验 Cookie 是否还有效
+ *
+ * 与 /api/library 的差异：账号库独立存储（`pan_current`），不进资源库文档，
+ * 避免「保存资源库」时顺手重写一遍 Cookie、也被 revision 冲突牵连。
+ */
+import { ConfigError, MAX_PAN_ACCOUNTS } from '../../_lib/contract.js';
+import {
+  handle, HttpError, optionsHandler, readJsonBody, requireAuth, send,
+} from '../../_lib/http.js';
+import {
+  maskPanLibrary, newPanAccountId, normalizePanLibrary, openPanLibrary, revealPanLibrary,
+} from '../../_lib/pan.js';
+import {
+  PAN_PROVIDERS, pollPanLogin, providerById, startPanLogin, supportsQrLogin, validatePanCookie,
+} from '../../_lib/pan_providers.js';
+import {
+  Conflict, countAffectedDevices, dropPanSession, PAN_LOGIN_TTL_MS, readPanLibrary,
+  readPanSession, writePanLibrary, writePanSession,
+} from '../../_lib/storage.js';
+
+export const onRequestOptions = optionsHandler;
+
+const clone = (value) => JSON.parse(JSON.stringify(value));
+
+function cryptoMode() {
+  const subtle = globalThis.crypto && globalThis.crypto.subtle;
+  return subtle ? 'aes-256-gcm' : 'base64';
+}
+
+function sessionId() {
+  const bytes = new Uint8Array(12);
+  if (globalThis.crypto && globalThis.crypto.getRandomValues) {
+    globalThis.crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i += 1) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  return `ls_${[...bytes].map((b) => b.toString(16).padStart(2, '0')).join('')}`;
+}
+
+function listView(library) {
+  return {
+    schemaVersion: library.schemaVersion,
+    revision: library.revision,
+    updatedAt: library.updatedAt,
+    accounts: maskPanLibrary(library).accounts,
+    providers: PAN_PROVIDERS.map((item) => ({
+      id: item.id,
+      name: item.name,
+      qr: !!item.qr && supportsQrLogin(item.id),
+      experimental: !!item.experimental,
+      prefsFile: item.prefsFile,
+      keys: item.keys,
+      hint: item.hint,
+    })),
+    maxAccounts: MAX_PAN_ACCOUNTS,
+    crypto: cryptoMode(),
+  };
+}
+
+export async function onRequestGet(context) {
+  return handle(context, async ({ env, request }) => {
+    await requireAuth(request, env, 'read');
+    const url = new URL(request.url);
+    const library = await readPanLibrary(env);
+    if (url.searchParams.get('reveal') === '1') {
+      // 明文只在显式请求时返回：默认列表页不需要，也不该在浏览器里长期驻留。
+      const opened = await revealPanLibrary(env, library);
+      return send({
+        env, request, status: 200,
+        body: { ...listView(library), accounts: opened.accounts.map((account) => ({
+          ...account, secrets: account.entries.length, masked: false,
+        })) },
+      });
+    }
+    return send({ env, request, status: 200, body: listView(library) });
+  });
+}
+
+/** 读库 → 改账号 → 写库；被并发改过就重读重试（扫码与编辑器同时操作很常见）。 */
+async function mutateLibrary(env, mutate) {
+  let lastConflict = null;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const current = await readPanLibrary(env);
+    const next = await mutate(clone(current));
+    if (!next) return { library: current, changed: false };
+    try {
+      const written = await writePanLibrary(env, next, current.revision);
+      return { library: written, changed: true };
+    } catch (error) {
+      if (!(error instanceof Conflict)) throw error;
+      lastConflict = error;
+    }
+  }
+  throw new HttpError(409, 'revision_conflict', '网盘账号库正在被其他操作修改，请重试');
+}
+
+async function saveAccount(env, body) {
+  const incoming = body.account;
+  if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming)) {
+    throw new ConfigError('缺少 account 对象');
+  }
+  const targetId = typeof incoming.id === 'string' ? incoming.id.trim() : '';
+  let savedId = '';
+  const { library } = await mutateLibrary(env, async (current) => {
+    const accounts = Array.isArray(current.accounts) ? current.accounts : [];
+    const index = targetId ? accounts.findIndex((item) => item.id === targetId) : -1;
+    const previous = index >= 0 ? accounts[index] : null;
+    if (!previous && accounts.length >= MAX_PAN_ACCOUNTS) {
+      throw new ConfigError(`网盘账号最多 ${MAX_PAN_ACCOUNTS} 个，请先删掉不用的`);
+    }
+    const taken = new Set(accounts.map((item) => item.id));
+    // 传入的值可能是明文（编辑器）或密文（原样回写）；normalizePanLibrary 会区分。
+    const { doc, warnings } = await normalizePanLibrary(env, {
+      accounts: [{
+        ...incoming,
+        id: targetId || newPanAccountId(taken),
+        createdAt: (previous && previous.createdAt) || incoming.createdAt,
+        updatedAt: undefined,
+      }],
+    });
+    const account = doc.accounts[0];
+    if (!account) {
+      throw new ConfigError(`账号不合法：${warnings.join('；') || '缺少键值对或文件名'}`);
+    }
+    account.updatedAt = new Date().toISOString();
+    if (index >= 0) accounts[index] = account;
+    else accounts.push(account);
+    savedId = account.id;
+    current.accounts = accounts;
+    return current;
+  });
+  const saved = (library.accounts || []).find((item) => item.id === savedId);
+  const masked = saved ? maskPanLibrary({ accounts: [saved] }).accounts[0] : null;
+  return { account: masked, revision: library.revision };
+}
+
+export async function onRequestPost(context) {
+  return handle(context, async ({ env, request }) => {
+    await requireAuth(request, env, 'write');
+    const body = await readJsonBody(request);
+    const action = String(body.action || 'save').trim();
+
+    if (action === 'login-start') {
+      const provider = String(body.provider || '').trim();
+      const meta = providerById(provider);
+      if (!meta) throw new ConfigError('未知的网盘类型');
+      if (!supportsQrLogin(provider)) {
+        throw new ConfigError(`${meta.name} 暂不支持云端扫码，请用「手工填写 Cookie」`);
+      }
+      const started = await startPanLogin(provider);
+      if (!started.ok) {
+        return send({
+          env, request, status: 502,
+          body: {
+            error: 'upstream_failed',
+            message: started.message || '扫码接口没有返回二维码',
+            debug: started.debug || [],
+          },
+        });
+      }
+      const id = sessionId();
+      const expiresAt = new Date(Date.now() + PAN_LOGIN_TTL_MS).toISOString();
+      await writePanSession(env, id, {
+        id,
+        provider,
+        session: started.session,
+        // 建号参数在 start 时就定下来：poll 只负责拿 Cookie，不再依赖前端传参。
+        prefsFile: String(body.prefsFile || meta.prefsFile || '').trim(),
+        keys: Array.isArray(body.keys) && body.keys.length
+          ? body.keys.map((key) => String(key)).slice(0, 6)
+          : meta.keys,
+        label: String(body.label || '').trim(),
+        expiresAt,
+        createdAt: new Date().toISOString(),
+      });
+      return send({
+        env, request, status: 200,
+        body: {
+          sessionId: id,
+          provider,
+          name: meta.name,
+          qr: started.qr,
+          tip: started.tip || meta.hint,
+          expiresAt,
+          debug: started.debug || [],
+        },
+      });
+    }
+
+    if (action === 'login-poll') {
+      const id = String(body.sessionId || '').trim();
+      if (!id) throw new ConfigError('缺少 sessionId');
+      const stored = await readPanSession(env, id);
+      if (!stored) {
+        return send({ env, request, status: 200, body: { status: 'expired', message: '二维码已过期，请重新发起扫码' } });
+      }
+      const result = await pollPanLogin(stored.provider, stored.session);
+      if (result.status !== 'confirmed') {
+        return send({
+          env, request, status: 200,
+          body: {
+            status: result.status === 'error' ? 'error' : result.status,
+            message: result.message || '',
+            debug: result.debug || [],
+          },
+        });
+      }
+      await dropPanSession(env, id);
+      const meta = providerById(stored.provider);
+      // 值就是 Cookie 串本身：jar 只认这个，写别的形式它读不出来。
+      const entries = (stored.keys && stored.keys.length ? stored.keys : ['cookie'])
+        .map((key) => ({ key, value: result.cookie }));
+      const { library } = await mutateLibrary(env, async (current) => {
+        current.accounts = Array.isArray(current.accounts) ? current.accounts : [];
+        const taken = new Set(current.accounts.map((item) => item.id));
+        const id2 = newPanAccountId(taken);
+        const { doc, warnings } = await normalizePanLibrary(env, {
+          accounts: [{
+            id: id2,
+            provider: stored.provider,
+            label: stored.label || `${(meta && meta.name) || stored.provider}（扫码）`,
+            prefsFile: stored.prefsFile || (meta && meta.prefsFile) || '',
+            entries,
+            nickname: result.nickname || '',
+            status: result.verified ? 'ok' : 'unverified',
+            statusMessage: result.message || '',
+            verifiedAt: result.verified ? new Date().toISOString() : '',
+          }],
+        });
+        const account = doc.accounts[0];
+        if (!account) {
+          throw new ConfigError(`扫码成功但建号失败：${warnings.join('；') || 'prefs 文件名不合法'}`);
+        }
+        current.accounts.push(account);
+        return current;
+      });
+      const created = library.accounts[library.accounts.length - 1];
+      return send({
+        env, request, status: 200,
+        body: {
+          status: 'confirmed',
+          account: maskPanLibrary({ accounts: [created] }).accounts[0],
+          revision: library.revision,
+          message: result.message || '',
+          debug: result.debug || [],
+        },
+      });
+    }
+
+    if (action === 'cancel') {
+      const id = String(body.sessionId || '').trim();
+      if (id) await dropPanSession(env, id);
+      return send({ env, request, status: 200, body: { ok: true } });
+    }
+
+    if (action === 'rename') {
+      const id = String(body.id || '').trim();
+      const label = String(body.label || '').trim().slice(0, 60);
+      if (!id) throw new ConfigError('缺少账号 id');
+      let found = false;
+      const { library } = await mutateLibrary(env, (current) => {
+        const hit = (current.accounts || []).find((item) => item.id === id);
+        if (!hit) return null;
+        found = true;
+        hit.label = label || hit.label;
+        hit.updatedAt = new Date().toISOString();
+        return current;
+      });
+      if (!found) throw new HttpError(404, 'not_found', '找不到该网盘账号');
+      return send({ env, request, status: 200, body: { ok: true, revision: library.revision } });
+    }
+
+    if (action === 'delete') {
+      const id = String(body.id || '').trim();
+      if (!id) throw new ConfigError('缺少账号 id');
+      let removed = false;
+      const { library } = await mutateLibrary(env, (current) => {
+        const before = Array.isArray(current.accounts) ? current.accounts : [];
+        const after = before.filter((item) => item.id !== id);
+        if (after.length === before.length) return null;
+        removed = true;
+        current.accounts = after;
+        return current;
+      });
+      if (!removed) throw new HttpError(404, 'not_found', '找不到该网盘账号');
+      const affectedDevices = await countAffectedDevices(env, { panAccountIds: [id] });
+      return send({
+        env, request, status: 200,
+        body: { ok: true, revision: library.revision, affectedDevices },
+      });
+    }
+
+    if (action === 'reveal') {
+      const id = String(body.id || '').trim();
+      const library = await readPanLibrary(env);
+      const opened = await openPanLibrary(env, library);
+      const accounts = id ? opened.accounts.filter((item) => item.id === id) : opened.accounts;
+      if (id && !accounts.length) throw new HttpError(404, 'not_found', '找不到该网盘账号');
+      return send({
+        env, request, status: 200,
+        body: {
+          accounts: accounts.map((account) => ({
+            id: account.id,
+            label: account.label,
+            prefsFile: account.prefsFile,
+            entries: account.entries,
+          })),
+          revision: library.revision,
+        },
+      });
+    }
+
+    if (action === 'check') {
+      const id = String(body.id || '').trim();
+      if (!id) throw new ConfigError('缺少账号 id');
+      const library = await readPanLibrary(env);
+      const account = (library.accounts || []).find((item) => item.id === id);
+      if (!account) throw new HttpError(404, 'not_found', '找不到该网盘账号');
+      const opened = await openPanLibrary(env, { accounts: [account] });
+      const cookie = (opened.accounts[0] && opened.accounts[0].entries[0]
+        && opened.accounts[0].entries[0].value) || '';
+      const result = await validatePanCookie(account.provider, cookie);
+      await mutateLibrary(env, (current) => {
+        const hit = (current.accounts || []).find((item) => item.id === id);
+        if (!hit) return null;
+        hit.status = result.ok ? 'ok' : (result.unsupported ? hit.status : 'invalid');
+        hit.statusMessage = result.message || '';
+        hit.verifiedAt = result.ok ? new Date().toISOString() : hit.verifiedAt;
+        if (result.nickname) hit.nickname = result.nickname;
+        hit.updatedAt = new Date().toISOString();
+        return current;
+      });
+      return send({
+        env, request, status: 200,
+        body: {
+          ok: !!result.ok,
+          unsupported: !!result.unsupported,
+          nickname: result.nickname || '',
+          message: result.message || '',
+        },
+      });
+    }
+
+    if (action === 'save') {
+      const result = await saveAccount(env, body);
+      return send({ env, request, status: 200, body: result });
+    }
+
+    throw new ConfigError(`未知的 action：${action}`);
+  });
+}

@@ -136,6 +136,18 @@ export const MAX_PAN_VALUE_LEN = 8192;
 export const PAN_PREFS_FILE_RE = /^[A-Za-z0-9_.-]{1,60}\.xml$/;
 const PAN_KEY_RE = /^[A-Za-z0-9_.-]{1,80}$/;
 
+/**
+ * 网盘账号库（pan_current）的引用与上限。
+ *
+ * 设备/套餐只保存 `pan.accountIds` 引用，账号本体（Cookie、prefs 键名、扫码
+ * 得到的昵称）存在独立的全局库里：换一次 Cookie 只改库，所有引用它的终端
+ * 下次同步即生效；也不用把同一份 Cookie 抄进几十份设备文档。
+ */
+export const MAX_PAN_ACCOUNTS = 20;
+/** 一台终端最多写几个 prefs 文件（夸克一个、百度一个……允许并存）。 */
+export const MAX_PAN_TARGETS = 8;
+export const PAN_ACCOUNT_ID_RE = /^pn_[0-9a-f]{8}$/;
+
 /** 库内 id 由编辑器生成，格式固定，便于设备侧引用时做正则校验。 */
 const LIB_SOURCE_ID_RE = /^s_[0-9a-f]{8}$/;
 const LIB_PACKAGE_ID_RE = /^pkg_[0-9a-f]{8}$/;
@@ -234,9 +246,14 @@ export function ensureVodSection(sections) {
 /** 网盘凭证节默认值：老文档没有这一节，读出时按此补齐。 */
 export const DEFAULT_PAN = {
   managed: false,
-  // 目标文件名（shared_prefs 目录下），例如 NewWxovFw_preferences.xml。
+  // 引用全局网盘账号库里的账号 id（pn_xxxxxxxx）。
+  accountIds: [],
+  // 展开后的产物：按 prefs 文件名分组的键值对。GET 时由 expandPan 写入；
+  // 也可以内联（不引用库、直接写死一份凭证）。
+  targets: [],
+  // 兼容字段：等价于只有一个 target 的老格式。v3.0.67 及更早的客户端只认这两个，
+  // 展开时会把第一个 target 回填到这里。
   prefsFile: '',
-  // [{ key, value }]：原样写回 prefs 的键值对。
   entries: [],
 };
 
@@ -250,8 +267,11 @@ export function ensureSectionDefaults(sections) {
     const pan = sections.pan;
     if (!pan || typeof pan !== 'object' || Array.isArray(pan)) {
       sections.pan = clone(DEFAULT_PAN);
-    } else if (!Array.isArray(pan.entries)) {
-      pan.entries = [];
+    } else {
+      if (!Array.isArray(pan.entries)) pan.entries = [];
+      if (!Array.isArray(pan.accountIds)) pan.accountIds = [];
+      if (!Array.isArray(pan.targets)) pan.targets = [];
+      if (typeof pan.prefsFile !== 'string') pan.prefsFile = '';
     }
   }
   const iptv = sections && sections.iptv;
@@ -822,15 +842,94 @@ function normalizeRequestHeaders(value, field, warnings) {
 }
 
 /**
- * 网盘凭证节：prefs 文件名 + 键值对，客户端据此写回 jar 的 SharedPreferences。
+ * 校验一组 [{key,value}]。
  *
  * 刻意不校验「这个键是不是某网盘的 Cookie」——那是 jar 的私有实现，换 jar
  * 就换一套键名。云端只做结构与安全校验，语义交给使用者。
+ */
+function panEntries(rawEntries, warnings, field = 'pan.entries') {
+  if (rawEntries === undefined || rawEntries === null) return [];
+  if (!Array.isArray(rawEntries)) throw new ConfigError(`${field} 必须是数组`);
+  const entries = [];
+  if (rawEntries.length > MAX_PAN_ENTRIES) {
+    warnings.push(`${field}: 超过 ${MAX_PAN_ENTRIES} 条上限，已截断`);
+  }
+  rawEntries.slice(0, MAX_PAN_ENTRIES).forEach((item, index) => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      warnings.push(`${field}[${index}]: 必须是对象，已忽略`);
+      return;
+    }
+    const key = str(item.key, '', `${field}[${index}].key`, MAX_PAN_KEY_LEN);
+    if (!key) {
+      warnings.push(`${field}[${index}]: 缺少 key，已忽略`);
+      return;
+    }
+    if (!PAN_KEY_RE.test(key)) {
+      warnings.push(`${field}[${index}].key: 只允许字母数字与 _ . -，已忽略`);
+      return;
+    }
+    // Cookie 偶尔带换行/制表符：prefs 存得下，但回填到 HTTP 头就是 CRLF 注入面。
+    const raw = item.value === undefined || item.value === null ? '' : String(item.value);
+    entries.push({ key, value: raw.replace(CONTROL_CHARS_RE, '').trim().slice(0, MAX_PAN_VALUE_LEN) });
+  });
+  return entries;
+}
+
+/** 校验一个「prefs 文件 + 键值对」目标；文件名非法直接丢弃整个 target。 */
+function panTarget(raw, warnings, field) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    warnings.push(`${field}: 必须是对象，已忽略`);
+    return null;
+  }
+  const prefs = str(raw.prefsFile, '', `${field}.prefsFile`, 64);
+  if (!prefs || !PAN_PREFS_FILE_RE.test(prefs)) {
+    warnings.push(`${field}.prefsFile: 只接受 shared_prefs 目录下的 .xml 文件名，已忽略`);
+    return null;
+  }
+  return { prefsFile: prefs, entries: panEntries(raw.entries, warnings, `${field}.entries`) };
+}
+
+/**
+ * 网盘凭证节：账号引用 + 内联目标 + 兼容的单目标老格式。
+ *
+ * v3.0.68 起改为「引用全局账号库」：`accountIds: ['pn_xxxxxxxx']`，账号本体
+ * （Cookie、prefs 键名、昵称）存在 `pan_current` 里，换 Cookie 不用改设备文档。
+ * 老字段 `prefsFile` / `entries` 仍然接受，效果等于一个内联 target。
  */
 function normalizePan(part, warnings) {
   const base = clone(DEFAULT_PAN);
   base.managed = bool(part.managed, false, 'pan.managed');
 
+  // 引用账号库
+  const rawIds = part.accountIds;
+  if (rawIds !== undefined && rawIds !== null && !Array.isArray(rawIds)) {
+    throw new ConfigError('pan.accountIds 必须是数组');
+  }
+  const ids = [];
+  for (const raw of (Array.isArray(rawIds) ? rawIds : [])) {
+    const id = String(raw == null ? '' : raw).trim();
+    if (!PAN_ACCOUNT_ID_RE.test(id)) {
+      warnings.push(`pan.accountIds: 忽略格式非法的账号 id ${id}`);
+      continue;
+    }
+    if (!ids.includes(id)) ids.push(id);
+    if (ids.length >= MAX_PAN_ACCOUNTS) break;
+  }
+  base.accountIds = ids;
+
+  // 内联目标（同文件多次出现时保留最后一个，展开阶段按 key 覆盖）
+  const rawTargets = part.targets;
+  if (rawTargets !== undefined && rawTargets !== null && !Array.isArray(rawTargets)) {
+    throw new ConfigError('pan.targets 必须是数组');
+  }
+  const targets = [];
+  (Array.isArray(rawTargets) ? rawTargets : []).slice(0, MAX_PAN_TARGETS).forEach((item, index) => {
+    const target = panTarget(item, warnings, `pan.targets[${index}]`);
+    if (target) targets.push(target);
+  });
+  base.targets = targets;
+
+  // 兼容老格式：单 prefs 文件 + 键值对
   const prefs = str(part.prefsFile, '', 'pan.prefsFile', 64);
   if (prefs && !PAN_PREFS_FILE_RE.test(prefs)) {
     warnings.push('pan.prefsFile: 只接受 shared_prefs 目录下的 .xml 文件名，已忽略');
@@ -838,38 +937,12 @@ function normalizePan(part, warnings) {
   } else {
     base.prefsFile = prefs;
   }
+  base.entries = panEntries(part.entries, warnings);
 
-  const rawEntries = part.entries;
-  const entries = [];
-  if (Array.isArray(rawEntries)) {
-    if (rawEntries.length > MAX_PAN_ENTRIES) {
-      warnings.push(`pan.entries: 超过 ${MAX_PAN_ENTRIES} 条上限，已截断`);
-    }
-    rawEntries.slice(0, MAX_PAN_ENTRIES).forEach((item, index) => {
-      if (!item || typeof item !== 'object' || Array.isArray(item)) {
-        warnings.push(`pan.entries[${index}]: 必须是对象，已忽略`);
-        return;
-      }
-      const key = str(item.key, '', `pan.entries[${index}].key`, MAX_PAN_KEY_LEN);
-      if (!key) {
-        warnings.push(`pan.entries[${index}]: 缺少 key，已忽略`);
-        return;
-      }
-      if (!PAN_KEY_RE.test(key)) {
-        warnings.push(`pan.entries[${index}].key: 只允许字母数字与 _ . -，已忽略`);
-        return;
-      }
-      // Cookie 偶尔带换行/制表符：prefs 存得下，但回填到 HTTP 头就是 CRLF 注入面。
-      const raw = item.value === undefined || item.value === null ? '' : String(item.value);
-      entries.push({ key, value: raw.replace(CONTROL_CHARS_RE, '').trim().slice(0, MAX_PAN_VALUE_LEN) });
-    });
-  } else if (rawEntries !== undefined && rawEntries !== null) {
-    throw new ConfigError('pan.entries 必须是数组');
-  }
-  base.entries = entries;
-
-  if (base.managed && !(base.prefsFile && base.entries.length)) {
-    warnings.push('pan: managed 为 true 但缺少 prefsFile 或 entries，终端会忽略该节');
+  const hasContent = base.accountIds.length || base.targets.length
+    || (base.prefsFile && base.entries.length);
+  if (base.managed && !hasContent) {
+    warnings.push('pan: managed 为 true 但没有任何账号引用或键值对，终端会忽略该节');
   }
   return base;
 }
@@ -1071,13 +1144,14 @@ export function expandIptvChannels(sections, library = null) {
  * 设备引用了全局资源库时，轻量视图里的 packages 摘要同时覆盖「引用的库套餐」
  * 与「设备内联套餐」，终端据此展示套餐名而无需额外请求库。
  */
-export function viewDocument(document, withPackages = false, library = null) {
+export function viewDocument(document, withPackages = false, library = null, panLibrary = null) {
   const out = clone(document);
   if (!out.sections) return out;
   ensureSectionDefaults(out.sections);
   // vod 与 iptv 彼此独立：只有 vod 的文档也要能展开 TVBox 站点，
   // 所以先展开 vod，再对 iptv 做原有的早退判断。
   out.sections = expandVodSites(out.sections, library);
+  out.sections = expandPan(out.sections, panLibrary);
   if (!out.sections.iptv) return out;
   out.sections = expandIptvChannels(out.sections, library);
 
@@ -1382,6 +1456,57 @@ export function expandVodSites(sections, library = null) {
   return out;
 }
 
+/**
+ * 网盘凭证展开：把 `accountIds` 引用解析成「prefs 文件 → 键值对」。
+ *
+ * 合并规则（后者覆盖前者）：
+ *   1. 内联 targets / 老格式 prefsFile+entries —— 设备自己写死的那份；
+ *   2. 引用的账号库条目 —— 库是唯一真源，改库即所有终端生效，必须赢过内联快照，
+ *      否则设备文档里残留的旧 Cookie 会一直盖住新 Cookie。
+ * 同一 prefs 文件出现多次时按 key 合并，不同网的键互不冲突。
+ *
+ * 同时回填 prefsFile/entries = 第一个目标：v3.0.67 及更早的客户端只认这两个字段，
+ * 这样新老终端能共用同一份配置（老终端只拿到第一个网盘，属可接受的降级）。
+ */
+export function expandPan(sections, panLibrary = null) {
+  const pan = sections && sections.pan;
+  if (!pan) return sections;
+  const out = clone(sections);
+  const accounts = (panLibrary && Array.isArray(panLibrary.accounts)) ? panLibrary.accounts : [];
+  const byFile = new Map();
+  const addTarget = (prefsFile, entries) => {
+    if (!prefsFile || !Array.isArray(entries) || !entries.length) return;
+    const list = byFile.get(prefsFile) || [];
+    for (const entry of entries) {
+      if (!entry || !entry.key) continue;
+      const value = entry.value === undefined || entry.value === null ? '' : String(entry.value);
+      const hit = list.find((item) => item.key === entry.key);
+      if (hit) hit.value = value;
+      else list.push({ key: entry.key, value });
+    }
+    byFile.set(prefsFile, list);
+  };
+
+  for (const target of (Array.isArray(pan.targets) ? pan.targets : [])) {
+    addTarget(target.prefsFile, target.entries);
+  }
+  if (pan.prefsFile && Array.isArray(pan.entries) && pan.entries.length) {
+    addTarget(pan.prefsFile, pan.entries);
+  }
+  for (const id of (Array.isArray(pan.accountIds) ? pan.accountIds : [])) {
+    const account = accounts.find((item) => item && item.id === id);
+    if (!account) continue;
+    addTarget(account.prefsFile, account.entries);
+  }
+
+  const targets = [...byFile].map(([prefsFile, entries]) => ({ prefsFile, entries }));
+  out.pan.targets = targets;
+  const first = targets[0];
+  out.pan.prefsFile = first ? first.prefsFile : '';
+  out.pan.entries = first ? first.entries : [];
+  return out;
+}
+
 const NORMALIZERS = {
   navigation: normalizeNavigation,
   startup: normalizeStartup,
@@ -1389,9 +1514,7 @@ const NORMALIZERS = {
   iptv: normalizeIptv,
   vod: normalizeVod,
   pan: normalizePan,
-};
-
-export function normalizeSections(raw) {
+};export function normalizeSections(raw) {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
     throw new ConfigError('sections 必须是对象');
   }

@@ -53,22 +53,28 @@ def build_editor_js() -> str:
     html = _read(ROOT / "editor" / "index.html")
     css = _read(ROOT / "editor" / "style.css")
     app = _read(ROOT / "editor" / "app.js")
+    # 二维码生成库（MIT，本地内联）：网盘扫码用，禁止运行时拉 CDN。
+    qr = _read(ROOT / "editor" / "qrcode.js")
 
-    if "</script" in app.lower():
-        raise SystemExit("editor/app.js 含有 </script，内联会截断 HTML，请先转义")
+    for name, text in (("app.js", app), ("qrcode.js", qr)):
+        if "</script" in text.lower():
+            raise SystemExit(f"editor/{name} 含有 </script，内联会截断 HTML，请先转义")
     if "</style" in css.lower():
         raise SystemExit("editor/style.css 含有 </style，内联会截断 HTML，请先转义")
 
     link_tag = '<link rel="stylesheet" href="/style.css">'
+    qr_tag = '<script src="/qrcode.js"></script>'
     script_tag = '<script src="/app.js"></script>'
-    if link_tag not in html or script_tag not in html:
-        raise SystemExit("editor/index.html 的 CSS/JS 引用标签与预期不符，请同步修改本脚本")
+    for tag in (link_tag, qr_tag, script_tag):
+        if tag not in html:
+            raise SystemExit(f"editor/index.html 缺少引用标签 {tag}，请同步修改本脚本")
     html = html.replace(link_tag, "<style>\n" + css + "\n</style>")
+    html = html.replace(qr_tag, "<script>\n" + qr + "\n</script>")
     html = html.replace(script_tag, "<script>\n" + app + "\n</script>")
 
     return (
         GENERATED_HEADER
-        + "// 数据源：editor/index.html + style.css + app.js（内联为单页，无需静态目录）\n"
+        + "// 数据源：editor/index.html + style.css + qrcode.js + app.js（内联为单页）\n"
         + "export const EDITOR_HTML = " + json.dumps(html, ensure_ascii=False) + ";\n"
     )
 

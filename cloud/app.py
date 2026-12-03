@@ -36,6 +36,7 @@ from .schema import (
     ensure_section_defaults,
     etag_for,
     expand_iptv_channels,
+    expand_pan,
     normalize_sections,
     package_channels,
 )
@@ -260,6 +261,9 @@ def create_app(env: dict[str, str] | None = None, storage: Storage | None = None
             view = dict(document)
             sections_view = ensure_section_defaults(copy.deepcopy(document["sections"]))
             sections_view = expand_iptv_channels(sections_view)
+            # 网盘凭证：FC 版同样没有账号库，expand 只负责合并内联目标并回填
+            # 兼容字段，保证老客户端（只认 prefsFile/entries）拿到同一份数据。
+            sections_view = expand_pan(sections_view)
             iptv = sections_view.get("iptv") or {}
             packages = iptv.get("packages")
             if isinstance(packages, list) and query.get("withPackages", [""])[0] != "1":

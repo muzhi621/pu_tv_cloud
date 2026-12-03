@@ -52,6 +52,25 @@ const state = {
     files: { 'arm64-v8a': null, 'armeabi-v7a': null },
   },
   updUploading: '',       // `${abi}` 正在上传的架构，用于按钮禁用与文案
+  // ---- 网盘账号库（与设备无关，GET/POST /api/pan） ----
+  // 扫码得到的 Cookie 存在云端，套餐/终端只引用 pn_xxxxxxxx，换号不用发版。
+  pan: null,              // 账号库文档；null = 尚未加载
+  panState: 'idle',       // idle | loading | ready | unsupported | error
+  panError: '',
+  panProviders: [],       // 服务端下发的网盘清单（含预置 prefsFile/键名）
+  panCrypto: '',          // aes-256-gcm | base64：让用户知道凭据是不是加密存的
+  panReveal: {},          // id → entries[]：点了「显示」才有的明文
+  panChecking: '',        // 正在校验的账号 id
+  panForm: {              // 手工添加表单（重绘不丢打字内容）
+    provider: 'quark',
+    label: '',
+    prefsFile: '',
+    keys: '',
+    cookie: '',
+  },
+  panLogin: null,         // 扫码会话：{sessionId, provider, name, qr, tip, status, message, debug}
+  panLoginTimer: 0,       // 轮询定时器句柄
+  panManualOpen: false,   // 「手工填写 Cookie」表单是否展开
   doc: null,
   original: null,
   catalog: null,
@@ -102,7 +121,8 @@ function setPath(obj, path, value) {
   // 不该顺手把「整节接管频道列表」也打开。
   // update 同理：改了更新策略却不勾「云端接管」，保存后终端还在用本地默认，
   // 是最容易踩的坑（这一节所有字段都以 managed 为门槛生效）。
-  if ((section === 'iptv' || section === 'vod' || section === 'navigation' || section === 'update')
+  if ((section === 'iptv' || section === 'vod' || section === 'navigation' || section === 'update'
+      || section === 'pan')
       && keys.length > 1 && keys[1] !== 'managed' && keys[1] !== 'wallpaper'
       && keys[1] !== 'requestHeaders'
       && obj[section] && typeof obj[section] === 'object' && !Array.isArray(obj[section])) {
@@ -3951,13 +3971,371 @@ async function clearUpdateFile(abi) {
  * 输入过程中可能是半截 JSON，解析失败就不动模型——等服务端在保存时给出
  * 明确报错，而不是在这里把用户敲到一半的内容清空。
  */
+/* ---------------- 网盘账号库（云端扫码 + 下发引用） ---------------- */
+
+function panAccounts() {
+  return arr(state.pan && state.pan.accounts);
+}
+
+function providerMeta(id) {
+  return arr(state.panProviders).find((item) => item.id === id) || null;
+}
+
+/** 网盘清单可能还没加载完（账号先到），退回用 id 当名字。 */
+function providerName(id) {
+  const meta = providerMeta(id);
+  return meta ? meta.name : (id || '自定义');
+}
+
+async function loadPan(force) {
+  syncConnection();
+  if (!state.base) return;
+  if (state.panState === 'loading' && !force) return;
+  state.panState = 'loading';
+  try {
+    const data = await request('/api/pan');
+    if (!isObj(data) || !Array.isArray(data.accounts)) {
+      state.pan = null;
+      state.panState = 'unsupported';
+      return;
+    }
+    state.pan = data;
+    state.panProviders = arr(data.providers);
+    state.panCrypto = String(data.crypto || '');
+    state.panState = 'ready';
+    state.panError = '';
+    // 账号被删后残留的明文缓存一并清掉，避免「显示」按钮还挂着旧值。
+    const known = new Set(arr(data.accounts).map((item) => item.id));
+    Object.keys(state.panReveal).forEach((id) => { if (!known.has(id)) delete state.panReveal[id]; });
+  } catch (error) {
+    state.pan = null;
+    state.panError = error.message + (error.status === 401 ? '（请检查登录状态）' : '');
+    state.panState = error.status === 404 || error.status === 405 ? 'unsupported' : 'error';
+  }
+}
+
+/** 扫码内容 → data URL。二维码库是本地的（构建时内联），不联网。 */
+function qrDataUrl(text) {
+  if (typeof qrcode !== 'function') return '';
+  try {
+    const qr = qrcode(0, 'M');
+    qr.addData(text);
+    qr.make();
+    return qr.createDataURL(6, 8);
+  } catch (_) {
+    return '';
+  }
+}
+
+function panStatusBadge(account) {
+  if (account.status === 'ok') return '<span class="badge">已验证</span>';
+  if (account.status === 'invalid') {
+    return '<span class="badge off" title="' + esc(account.statusMessage || '')
+      + '">已失效</span>';
+  }
+  return '<span class="badge warn" title="还没有用网盘接口校验过">未校验</span>';
+}
+
+function panLoginState(login) {
+  if (!login) return '';
+  if (login.status === 'confirmed') return '已登录，正在保存…';
+  if (login.status === 'scanned') return '已扫码，请在手机上点「确认登录」';
+  if (login.status === 'error') return login.message || '登录失败';
+  if (login.status === 'expired') return login.message || '二维码已过期';
+  if (login.status === 'starting') return '正在向网盘申请二维码…';
+  return '等待扫码…';
+}
+
+function renderPanLogin() {
+  const mask = $('panLogin');
+  const host = $('panLoginCard');
+  if (!mask || !host) return;
+  const login = state.panLogin;
+  if (!login) {
+    mask.hidden = true;
+    host.innerHTML = '';
+    return;
+  }
+  mask.hidden = false;
+  let qr = '';
+  if (login.qr && login.qr.type === 'content') {
+    const url = qrDataUrl(login.qr.content);
+    qr = url
+      ? '<img class="pan-qr-img" alt="扫码登录二维码" src="' + url + '">'
+      : '<p class="muted">二维码生成失败，请在手机上打开：<br><code>'
+        + esc(login.qr.content) + '</code></p>';
+  } else if (login.qr && login.qr.type === 'image') {
+    qr = '<img class="pan-qr-img" alt="扫码登录二维码" src="' + esc(login.qr.url) + '">';
+  } else {
+    qr = '<p class="muted">这个网盘没有返回二维码。</p>';
+  }
+  const debug = arr(login.debug);
+  const debugHtml = debug.length
+    ? '<details class="pan-debug"><summary>接口原始返回（排查用）</summary><pre>'
+      + esc(debug.map((item) => `[${item.step}] HTTP ${item.status}\n${item.body || ''}`).join('\n\n'))
+      + '</pre></details>'
+    : '';
+  host.innerHTML = '<h2>扫码登录 · ' + esc(login.name || providerName(login.provider)) + '</h2>'
+    + '<p class="meta">' + esc(login.tip || '') + '</p>'
+    + '<div class="pan-qr">' + qr + '</div>'
+    + '<p class="pan-login-state' + (login.status === 'error' ? ' err' : '') + '">'
+    + esc(panLoginState(login)) + '</p>'
+    + debugHtml
+    + '<p class="hint">扫码只拿到「登录态」（Cookie），不会保存网盘账号密码。'
+    + '拿到后立刻加密存进云端账号库，编辑器默认看不到明文。</p>'
+    + '<div class="toolbar"><button class="ghost" data-pan="login-cancel">关闭</button></div>';
+}
+
+function stopPanPolling() {
+  if (state.panLoginTimer) {
+    window.clearInterval(state.panLoginTimer);
+    state.panLoginTimer = 0;
+  }
+}
+
+async function startPanLogin() {
+  const provider = state.panForm.provider || 'quark';
+  const meta = providerMeta(provider);
+  if (meta && !meta.qr) {
+    message(providerName(provider) + ' 暂不支持云端扫码，请用「手工填写 Cookie」。', 'err');
+    return;
+  }
+  stopPanPolling();
+  state.panLogin = { provider, name: providerName(provider), status: 'starting', tip: '', qr: null, debug: [] };
+  renderPanLogin();
+  try {
+    const data = await request('/api/pan', {
+      method: 'POST',
+      write: true,
+      body: JSON.stringify({
+        action: 'login-start',
+        provider,
+        label: state.panForm.label,
+        prefsFile: state.panForm.prefsFile || (meta && meta.prefsFile) || '',
+        keys: parsePanKeys(state.panForm.keys || ((meta && meta.keys) || []).join(',')),
+      }),
+    });
+    state.panLogin = {
+      sessionId: data.sessionId,
+      provider: data.provider || provider,
+      name: data.name || providerName(provider),
+      qr: data.qr || null,
+      tip: data.tip || '',
+      status: 'wait',
+      message: '',
+      debug: arr(data.debug),
+      expiresAt: data.expiresAt,
+    };
+    renderPanLogin();
+    state.panLoginTimer = window.setInterval(pollPanLogin, 2500);
+  } catch (error) {
+    state.panLogin = {
+      provider, name: providerName(provider), status: 'error', qr: null,
+      message: error.message + hintOf(error), debug: arr(error.data && error.data.debug),
+    };
+    renderPanLogin();
+  }
+}
+
+async function pollPanLogin() {
+  const login = state.panLogin;
+  if (!login || !login.sessionId) return;
+  if (login.expiresAt && Date.parse(login.expiresAt) < Date.now()) {
+    stopPanPolling();
+    state.panLogin = { ...login, status: 'expired' };
+    renderPanLogin();
+    return;
+  }
+  try {
+    const data = await request('/api/pan', {
+      method: 'POST',
+      write: true,
+      body: JSON.stringify({ action: 'login-poll', sessionId: login.sessionId }),
+    });
+    if (!state.panLogin || state.panLogin.sessionId !== login.sessionId) return;
+    if (data.status === 'confirmed') {
+      stopPanPolling();
+      state.panLogin = { ...state.panLogin, status: 'confirmed', debug: arr(data.debug) };
+      renderPanLogin();
+      const name = (data.account && data.account.label) || '网盘账号';
+      await loadPan(true);
+      toast('已保存：' + name);
+      message('「' + name + '」登录成功，凭据已加密存进云端。'
+        + '到「套餐管理」或「终端管理」里勾选它，终端下次同步就会带上。', 'ok');
+      window.setTimeout(() => closePanLogin(), 1200);
+      render();
+      return;
+    }
+    // wait / scanned / error / expired：只更新状态，不打断轮询（error 也继续，
+    // 用户重新扫一次同一个二维码往往就过了；真过期会返回 expired 并停）。
+    state.panLogin = {
+      ...state.panLogin,
+      status: data.status || 'wait',
+      message: data.message || '',
+      debug: arr(data.debug).length ? arr(data.debug) : state.panLogin.debug,
+    };
+    renderPanLogin();
+  } catch (error) {
+    state.panLogin = { ...state.panLogin, status: 'error', message: error.message };
+    renderPanLogin();
+  }
+}
+
+async function closePanLogin() {
+  const login = state.panLogin;
+  stopPanPolling();
+  state.panLogin = null;
+  renderPanLogin();
+  if (login && login.sessionId && login.status !== 'confirmed') {
+    // 尽力而为：取消会话，别在 KV 里留一个 10 分钟的空壳。
+    try {
+      await request('/api/pan', {
+        method: 'POST', write: true,
+        body: JSON.stringify({ action: 'cancel', sessionId: login.sessionId }),
+      });
+    } catch (_) { /* 无所谓 */ }
+  }
+}
+
+function parsePanKeys(raw) {
+  return String(raw || '')
+    .split(/[,，\s]+/)
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
+/** 手工填写时，跟着网盘类型带出预置的 prefs 文件名与键名。 */
+function applyProviderDefaults(provider) {
+  const meta = providerMeta(provider);
+  state.panForm.provider = provider;
+  state.panForm.prefsFile = meta ? (meta.prefsFile || '') : '';
+  state.panForm.keys = meta ? arr(meta.keys).join(',') : '';
+}
+
+function renderPanLibrary() {
+  if (state.panState === 'unsupported') {
+    return '<h2>网盘配置</h2>' + libraryUnsupportedHtml();
+  }
+  const accounts = panAccounts();
+  const providers = arr(state.panProviders);
+  const form = state.panForm;
+  const cryptoNote = state.panCrypto === 'aes-256-gcm'
+    ? '凭据以 <b>AES-256-GCM</b> 加密存储（密钥来自服务端环境变量 / 读写令牌）。'
+    : '当前运行时不支持 WebCrypto，凭据只做了 base64 混淆——请勿在共享环境长期保存。';
+
+  const rows = accounts.map((account) => {
+    const reveal = state.panReveal[account.id];
+    const keys = arr(account.entries).map((item) => item.key);
+    const values = reveal
+      ? '<tr class="lib-expand-row"><td colspan="5"><div class="pan-reveal"><p class="meta">'
+        + esc(account.prefsFile) + '</p><textarea rows="' + Math.min(6, keys.length + 1)
+        + '" readonly style="width:100%;font-family:monospace">'
+        + esc(arr(reveal).map((item) => `${item.key}=${item.value}`).join('\n'))
+        + '</textarea></div></td></tr>'
+      : '';
+    return '<tr>'
+      + '<td><input class="lib-input" data-pan-input="label" data-id="' + esc(account.id)
+      + '" value="' + esc(account.label || '') + '">'
+      + (account.nickname ? '<br><span class="meta">账号：' + esc(account.nickname) + '</span>' : '')
+      + '</td>'
+      + '<td>' + esc(providerName(account.provider))
+      + (account.statusMessage ? '<br><span class="meta" title="' + esc(account.statusMessage)
+        + '">' + esc(account.statusMessage.slice(0, 40)) + '</span>' : '') + '</td>'
+      + '<td><code>' + esc(account.prefsFile) + '</code><br><span class="meta">'
+      + esc(keys.join(' / ')) + '</span></td>'
+      + '<td>' + panStatusBadge(account) + '<br><span class="meta">'
+      + esc(formatWhen(account.updatedAt)) + '</span></td>'
+      + '<td class="pan-actions">'
+      + '<button class="tiny" data-pan="check" data-id="' + esc(account.id) + '">'
+      + (state.panChecking === account.id ? '校验中…' : '校验') + '</button>'
+      + '<button class="tiny" data-pan="' + (reveal ? 'hide' : 'reveal') + '" data-id="'
+      + esc(account.id) + '">' + (reveal ? '隐藏' : '显示') + '</button>'
+      + '<button class="tiny danger" data-pan="delete" data-id="' + esc(account.id)
+      + '">删除</button>'
+      + '</td></tr>' + values;
+  }).join('');
+
+  const providerOptions = providers.map((item) =>
+    '<option value="' + esc(item.id) + '"' + (form.provider === item.id ? ' selected' : '') + '>'
+    + esc(item.name) + (item.qr ? '' : '（仅手工）')
+    + (item.experimental ? ' · 实验' : '') + '</option>').join('');
+  const meta = providerMeta(form.provider);
+
+  return '<h2>网盘配置（' + accounts.length + ' 个账号）</h2>'
+    + '<p class="hint">在这里扫码一次，就能让所有引用它的终端免登录播放网盘片源。'
+    + '扫码只拿登录态（Cookie），不保存账号密码；' + cryptoNote
+    + '<br>账号加好后，到 <b>套餐管理 → TVBox/网盘</b> 或 <b>终端管理 → 网盘凭证下发</b> 里勾选，'
+    + '终端下次同步即生效（约 3 分钟，或在影音页点「重新获取配置」立即拉取）。</p>'
+    + '<div class="toolbar">'
+    + '<button class="ghost" data-pan="refresh">刷新账号库</button>'
+    + '<span class="meta">上限 ' + esc((state.pan && state.pan.maxAccounts) || 20) + ' 个</span>'
+    + '</div>'
+
+    + '<h3>添加网盘</h3>'
+    + '<div class="toolbar">'
+    + '<select class="lib-input" data-pan-input="provider">' + providerOptions + '</select>'
+    + '<input class="lib-input" data-pan-input="label" placeholder="备注名（可空，如「家里夸克」）"'
+    + ' value="' + esc(form.label) + '">'
+    + '<button class="primary" data-pan="login-start"'
+    + (meta && !meta.qr ? ' disabled title="该网盘只支持手工填写"' : '') + '>扫码登录</button>'
+    + '<button class="ghost" data-pan="manual-toggle">'
+    + (state.panManualOpen ? '收起手工填写' : '手工填写 Cookie') + '</button>'
+    + '</div>'
+    + (meta && meta.hint ? '<p class="hint">' + esc(meta.hint) + '</p>' : '')
+    + (state.panManualOpen ? panManualForm(form, meta) : '')
+
+    + '<h3>账号列表（' + accounts.length + '）</h3>'
+    + (accounts.length
+      ? '<table class="device-table lib-table"><thead><tr><th>名称</th><th>网盘</th>'
+        + '<th>写入位置</th><th>状态</th><th>操作</th></tr></thead><tbody>' + rows + '</tbody></table>'
+      : '<p class="muted">还没有账号。选一个网盘点「扫码登录」，或用「手工填写 Cookie」。</p>')
+    + '<p class="hint">「校验」会用网盘自己的接口试一次 Cookie：'
+    + '夸克 / 115 / 百度能给出结论，其它网盘只能靠终端实测。'
+    + 'Cookie 过期（常见于在手机上退出登录、或同账号在多处反复登录）时，重新扫码即可。</p>';
+}
+
+function panManualForm(form, meta) {
+  return '<div class="pan-manual">'
+    + '<label class="df-field"><span>prefs 文件名（shared_prefs 目录下）</span>'
+    + '<input type="text" data-pan-input="prefsFile" value="' + esc(form.prefsFile)
+    + '" placeholder="NewWxovFw_preferences.xml"></label>'
+    + '<label class="df-field"><span>键名（多个用逗号分隔，值会同时写进这些键）</span>'
+    + '<input type="text" data-pan-input="keys" value="' + esc(form.keys)
+    + '" placeholder="wx_quark_cookie"></label>'
+    + '<label class="df-field"><span>Cookie / 凭证值</span>'
+    + '<textarea rows="4" data-pan-input="cookie" style="font-family:monospace"'
+    + ' placeholder="__pus=...; __puus=...">' + esc(form.cookie) + '</textarea></label>'
+    + '<p class="meta">键名不确定时，先勾上预置键；把同一份值写进多个候选键对 jar 无害'
+    + '（它只读自己那个）。实在不确定就先用终端诊断页「导出网盘凭证」看一眼真实键名。'
+    + (meta && meta.experimental ? '<br>该网盘为实验支持，扫码失败时请走这条路。' : '') + '</p>'
+    + '<div class="toolbar"><button class="primary" data-pan="manual-save">保存账号</button></div>'
+    + '</div>';
+}
+
 function onPanFormInput(target) {
+  const kind = target.dataset.panInput;
+  const id = target.dataset.id || '';
+  if (kind === 'label' && id) {
+    // 账号重命名：直接改库（低频操作，不必再点保存）。
+    const account = panAccounts().find((item) => item.id === id);
+    if (account) account.label = String(target.value || '').trim().slice(0, 60);
+    return;
+  }
+  if (kind === 'provider') {
+    applyProviderDefaults(target.value);
+    render();
+    return;
+  }
+  if (kind === 'prefsFile' || kind === 'keys' || kind === 'cookie') {
+    state.panForm[kind] = target.value;
+    return;
+  }
+  // 单终端 / 套餐里的内联凭证（高级折叠区）
   if (!state.doc || !isObj(state.doc.sections)) return;
   if (!isObj(state.doc.sections.pan)) {
-    state.doc.sections.pan = { managed: false, prefsFile: '', entries: [] };
+    state.doc.sections.pan = { managed: false, accountIds: [], targets: [], prefsFile: '', entries: [] };
   }
   const pan = state.doc.sections.pan;
-  const kind = target.dataset.panInput;
   if (kind === 'prefsFile') {
     pan.prefsFile = String(target.value || '').trim().slice(0, 64);
     pan.managed = true;
@@ -3977,12 +4355,136 @@ function onPanFormInput(target) {
       // 有内容就顺手打开「云端接管本节」，少一个「填了却没生效」的坑。
       if (pan.entries.length || pan.prefsFile) pan.managed = true;
       markDirty();
-    } catch (_) { /* 等用户把 JSON 写完 */ }
+    } catch (_) { /* 半截 JSON：等服务端保存时再报错 */ }
   }
 }
 
-/** 资源库输入：只写模型 + 点亮「未保存」，不重绘（重绘会抢走输入焦点）。 */
-function onLibraryInput(target) {
+/* ---------------- 网盘账号库：操作 ---------------- */
+
+async function savePanManual() {
+  const form = state.panForm;
+  const keys = parsePanKeys(form.keys);
+  if (!form.prefsFile) { message('请先填 prefs 文件名（例如 NewWxovFw_preferences.xml）。', 'err'); return; }
+  if (!keys.length) { message('请填至少一个键名（例如 wx_quark_cookie）。', 'err'); return; }
+  if (!form.cookie.trim()) { message('请粘贴 Cookie 值。', 'err'); return; }
+  try {
+    const data = await request('/api/pan', {
+      method: 'POST',
+      write: true,
+      body: JSON.stringify({
+        action: 'save',
+        account: {
+          provider: form.provider,
+          label: form.label,
+          prefsFile: form.prefsFile,
+          entries: keys.map((key) => ({ key, value: form.cookie.trim() })),
+          status: 'unverified',
+        },
+      }),
+    });
+    state.panForm.cookie = '';
+    state.panManualOpen = false;
+    await loadPan(true);
+    render();
+    const name = (data.account && data.account.label) || '网盘账号';
+    message('已保存「' + name + '」。到套餐管理 / 终端管理里勾选它即可下发；'
+      + '想确认 Cookie 还能用，点列表里的「校验」。', 'ok');
+  } catch (error) {
+    message('保存失败：' + error.message + hintOf(error), 'err');
+  }
+}
+
+async function savePanLabel(id) {
+  const account = panAccounts().find((item) => item.id === id);
+  if (!account) return;
+  try {
+    await request('/api/pan', {
+      method: 'POST',
+      write: true,
+      body: JSON.stringify({ action: 'rename', id, label: account.label }),
+    });
+  } catch (_) { /* 改名失败不值得打断用户，下次进页面还会是旧名字 */ }
+}
+
+async function revealPanAccount(id) {
+  if (state.panReveal[id]) { delete state.panReveal[id]; render(); return; }
+  try {
+    const data = await request('/api/pan', {
+      method: 'POST',
+      write: true,
+      body: JSON.stringify({ action: 'reveal', id }),
+    });
+    const account = arr(data.accounts)[0];
+    state.panReveal[id] = arr(account && account.entries);
+    render();
+  } catch (error) {
+    message('读取明文失败：' + error.message + hintOf(error), 'err');
+  }
+}
+
+async function checkPanAccount(id) {
+  if (state.panChecking) return;
+  state.panChecking = id;
+  render();
+  try {
+    const data = await request('/api/pan', {
+      method: 'POST',
+      write: true,
+      body: JSON.stringify({ action: 'check', id }),
+    });
+    await loadPan(true);
+    render();
+    if (data.unsupported) {
+      message('该网盘没有云端校验接口，只能靠终端实测：勾到套餐里、在电视上打开一个网盘片源看看。', 'ok');
+    } else if (data.ok) {
+      message('Cookie 有效' + (data.nickname ? '，账号：' + data.nickname : '') + '。', 'ok');
+    } else {
+      message('Cookie 已失效：' + (data.message || '网盘返回未登录')
+        + '\n\n重新扫码（或重新粘贴 Cookie）即可；失效最常见的原因是手机上退出了该账号。', 'err');
+    }
+  } catch (error) {
+    message('校验失败：' + error.message + hintOf(error), 'err');
+  } finally {
+    state.panChecking = '';
+    render();
+  }
+}
+
+async function deletePanAccount(id) {
+  const account = panAccounts().find((item) => item.id === id);
+  const name = (account && account.label) || id;
+  if (!window.confirm('删除「' + name + '」？\n\n引用它的套餐 / 终端会失去这个网盘的登录态，'
+    + '需要重新扫码。已经下发到终端的 Cookie 不会被远程抹掉。')) return;
+  try {
+    const data = await request('/api/pan', {
+      method: 'POST',
+      write: true,
+      body: JSON.stringify({ action: 'delete', id }),
+    });
+    await loadPan(true);
+    render();
+    const affected = Number(data && data.affectedDevices) || 0;
+    message('已删除「' + name + '」'
+      + (affected ? '，有 ' + affected + ' 台终端引用了它，下次同步会失去该网盘。' : '。'), 'ok');
+  } catch (error) {
+    message('删除失败：' + error.message + hintOf(error), 'err');
+  }
+}
+
+function onPanAction(button) {
+  const kind = button.dataset.pan;
+  const id = button.dataset.id || '';
+  if (kind === 'refresh') { loadPan(true).then(render); return; }
+  if (kind === 'login-start') { startPanLogin(); return; }
+  if (kind === 'login-cancel') { closePanLogin(); return; }
+  if (kind === 'manual-toggle') { state.panManualOpen = !state.panManualOpen; render(); return; }
+  if (kind === 'manual-save') { savePanManual(); return; }
+  if (kind === 'reveal' || kind === 'hide') { revealPanAccount(id); return; }
+  if (kind === 'delete') { deletePanAccount(id); return; }
+  if (kind === 'check') { checkPanAccount(id); return; }
+}
+
+/** 资源库输入：只写模型 + 点亮「未保存」，不重绘（重绘会抢走输入焦点）。 */function onLibraryInput(target) {
   const kind = target.dataset.libInput;
   if (!kind) return;
   if (kind === 'import-urls') { state.libUrlText = target.value; return; }
@@ -4085,7 +4587,7 @@ function renderPanel() {
   // /api/devices。这样即使没点「连接并加载」，终端在线/离线也能日常显示。
   const standaloneTab = state.activeTab === 'iptv-lib' || state.activeTab === 'iptv-plan'
     || state.activeTab === 'vod-lib' || state.activeTab === 'devices'
-    || state.activeTab === 'update-lib'
+    || state.activeTab === 'update-lib' || state.activeTab === 'pan-lib'
     || state.activeTab === 'bundles';
   if (!state.doc && !standaloneTab) {
     $('panel').innerHTML = '<p class="muted">请先点击右上角「连接并加载」。</p>';
@@ -4097,6 +4599,7 @@ function renderPanel() {
     iptv: renderIptvDispatch, 'iptv-lib': renderIptvLibrary,
     'iptv-plan': renderIptvPlans,
     'vod-lib': renderVodLibrary, 'update-lib': renderUpdateLibrary,
+    'pan-lib': renderPanLibrary,
     devices: renderDevices };
   const renderer = renderers[state.activeTab] || renderBundles;
   $('panel').innerHTML = renderer();
@@ -4244,23 +4747,67 @@ function deviceIptvBlock() {
  * 原样写回同名 prefs 文件。键名是 jar 的私有实现，编辑器不猜语义，只做 JSON
  * 的宽松解析；白名单（文件名 / 键名 / 值长度）在服务端契约里校验。
  */
+/**
+ * 单终端 / 套餐的网盘区：勾选账号库里的账号（可多选）。
+ *
+ * 以前这里是一段 JSON 文本框，用户得先在电视上扫码、再把导出的 JSON 粘进来。
+ * 现在账号由「网盘配置」页统一管理（云端扫码或手工填），这里只剩引用关系：
+ * 勾哪个账号，这台终端就带上哪个网盘的登录态。
+ */
 function devicePanBlock() {
   const pan = isObj(state.doc.sections.pan) ? state.doc.sections.pan : {};
-  const entriesJson = JSON.stringify(arr(pan.entries), null, 2);
-  return dfCheck('pan.managed', '云端接管本节')
+  const accounts = panAccounts();
+  let html = dfCheck('pan.managed', '云端接管本节');
+  if (state.panState === 'loading' || state.panState === 'idle') {
+    return html + '<p class="meta">正在读取网盘账号库…</p>';
+  }
+  if (state.panState === 'unsupported') {
+    return html + '<p class="meta">当前服务端还没有网盘账号库接口，请先部署最新 Edge Functions。'
+      + '</p>' + panInlineHtml(pan);
+  }
+  if (state.panState === 'error') {
+    return html + '<p class="meta">账号库读取失败：'
+      + esc(state.panError || '检查「访问令牌（读）」') + '。</p>' + panInlineHtml(pan);
+  }
+  const picked = arr(pan.accountIds);
+  if (!accounts.length) {
+    html += '<p class="meta">账号库还是空的：到「<b>网盘配置</b>」页扫码（或手工填 Cookie）添加一个，'
+      + '再回来勾选。终端会在初始化 spider 之前把凭证写进 jar 的 prefs，打开影音就是登录状态。</p>';
+  } else {
+    html += '<p class="meta">勾选要下发给这台终端的网盘账号；不同网盘写不同 prefs 文件，可同时勾选。</p>'
+      + '<div class="df-multi">' + accounts.map((account) => {
+        const meta = providerMeta(account.provider);
+        const keys = arr(account.entries).map((item) => item.key).join(' / ');
+        return '<label><input type="checkbox" data-df-multi="pan.accountIds" data-value="'
+          + esc(account.id) + '"' + (picked.includes(account.id) ? ' checked' : '') + '> '
+          + esc(account.label || account.id)
+          + '（' + esc(meta ? meta.name : account.provider) + ' · <code>' + esc(keys) + '</code>）'
+          + (account.status === 'invalid' ? ' <span class="badge off">已失效</span>' : '')
+          + (account.status === 'ok' ? ' <span class="badge">已验证</span>' : '')
+          + '</label>';
+      }).join('') + '</div>';
+    const known = new Set(accounts.map((account) => account.id));
+    const stale = picked.filter((id) => !known.has(id));
+    if (stale.length) {
+      html += '<p class="meta">有 ' + stale.length + ' 个引用已失效（账号被删）：'
+        + esc(stale.join('、')) + '。取消勾选后重新选择即可。</p>';
+    }
+  }
+  return html + panInlineHtml(pan);
+}
+
+/** 内联凭证（不建账号也能下发）：折叠起来，避免和「勾账号」打架。 */
+function panInlineHtml(pan) {
+  return '<details class="pan-advanced"><summary>高级：直接内联一份凭证（不走账号库）</summary>'
     + '<label class="df-field"><span>prefs 文件名（shared_prefs 目录下）</span>'
-    + '<input type="text" data-pan-input="prefsFile" value="'
-    + esc(pan.prefsFile || '') + '" placeholder="NewWxovFw_preferences.xml"></label>'
+    + '<input type="text" data-pan-input="prefsFile" value="' + esc(pan.prefsFile || '')
+    + '" placeholder="NewWxovFw_preferences.xml"></label>'
     + '<label class="df-field"><span>键值对 JSON</span>'
-    + '<textarea rows="8" data-pan-input="entries" style="font-family:monospace"'
+    + '<textarea rows="5" data-pan-input="entries" style="font-family:monospace"'
     + ' placeholder="[{&quot;key&quot;:&quot;wx_quark_cookie&quot;,&quot;value&quot;:&quot;...&quot;}]">'
-    + esc(entriesJson) + '</textarea></label>'
-    + '<p class="meta">终端在 <b>初始化 spider 之前</b>把这些键写进 '
-    + '<code>shared_prefs/&lt;文件名&gt;</code>，打开影音时已经是登录状态，'
-    + '不必在电视上扫码。<br>取值来源：在任意一台终端扫码登录一次 → 诊断页点'
-    + '「导出网盘凭证」→ 把生成的 JSON 原样粘到这里。<br>'
-    + '<b>Cookie 是账号凭据</b>：内容随设备配置一起存储，只对持有读令牌的人可见；'
-    + '换账号或换 jar 时记得回来更新。</p>';
+    + esc(JSON.stringify(arr(pan.entries), null, 2)) + '</textarea></label>'
+    + '<p class="meta">勾了账号就不用填这里；这里是给「某个 jar 版本要特殊键名」留的后门。'
+    + '</p></details>';
 }
 
 function deviceVodBlock() {
@@ -4754,6 +5301,8 @@ function render() {
   });
   renderPanel();
   renderExtra();
+  // 扫码弹窗不在 #panel 里（它是 body 级遮罩），重绘面板时单独刷新。
+  renderPanLogin();
 }
 
 /* ---------------- 操作 ---------------- */
@@ -4801,6 +5350,11 @@ async function ensureRemoteData(tab) {
       jobs.push(loadLibrary(true));
     }
   }
+  // 网盘账号库：网盘页要用，套餐/终端的「网盘凭证下发」也要用它列账号。
+  if ((tab === 'pan-lib' || tab === 'bundles' || tab === 'devices')
+    && state.panState !== 'ready' && state.panState !== 'loading') {
+    jobs.push(loadPan(true));
+  }
   // 在线更新页要显示「几个套餐在引用这条版本」，套餐库也得就位。
   if ((tab === 'bundles' || tab === 'devices' || tab === 'update-lib')
     && state.bundleState !== 'ready' && state.bundleState !== 'loading') {
@@ -4836,7 +5390,10 @@ async function reloadAll() {
     state.catalog = null;
     state.bundleState = 'idle';
     state.libraryState = 'idle';
-    await Promise.all([loadCatalogOnly(), loadDevicesOnly(), loadLibrary(true), loadBundles()]);
+    state.panState = 'idle';
+    await Promise.all([
+      loadCatalogOnly(), loadDevicesOnly(), loadLibrary(true), loadBundles(), loadPan(true),
+    ]);
     const online = arr(state.devices).filter((d) => d.online && !d.hidden).length;
     statusText('已就绪 · 在线 ' + online + ' / 共 ' + arr(state.devices).length + ' 台');
     render();
@@ -5172,6 +5729,17 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
+  // ---- 网盘扫码弹窗：二维码在本地渲染，状态由轮询更新 ----
+  const panMask = $('panLogin');
+  if (panMask) {
+    panMask.addEventListener('click', (event) => {
+      const button = event.target.closest('button[data-pan]');
+      if (button) { onPanAction(button); return; }
+      // 点遮罩空白处等于「关闭」：扫码往往只是顺手看一眼，别逼用户找按钮。
+      if (event.target === panMask) closePanLogin();
+    });
+  }
+
   $('tabs').addEventListener('click', (event) => {
     const button = event.target.closest('button[data-tab]');
     if (!button) return;
@@ -5292,6 +5860,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
 
   $('panel').addEventListener('click', (event) => {
+    const panButton = event.target.closest('button[data-pan]');
+    if (panButton) { onPanAction(panButton); return; }
     const libButton = event.target.closest('button[data-lib]');
     if (libButton) { onLibraryAction(libButton); return; }
     const batchButton = event.target.closest('button[data-batch]');
@@ -5307,6 +5877,11 @@ document.addEventListener('DOMContentLoaded', () => {
 
   $('panel').addEventListener('change', (event) => {
     const target = event.target;
+    // 账号改名：输入时只改模型，失焦/回车才落库，避免每敲一个字一次请求。
+    if (target.dataset.panInput === 'label' && target.dataset.id) {
+      savePanLabel(target.dataset.id);
+      return;
+    }
     if (target.dataset.pkg && state.doc) {
       // 勾选的是资源库套餐 id，写入 iptv.packageIds 并记录当时的资源库 revision。
       const iptv = iptvSection();

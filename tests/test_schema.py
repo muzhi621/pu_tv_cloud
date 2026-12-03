@@ -782,7 +782,8 @@ class LibraryModelTests(unittest.TestCase):
         self.assertEqual(library["revision"], 0)
         self.assertEqual(library["updatedAt"], "")
         self.assertEqual(library["iptv"], {"sources": [], "packages": [], "epgUrl": ""})
-        self.assertEqual(library["vod"], {"sources": [], "sites": [], "defaultSiteId": ""})
+        self.assertEqual(library["vod"],
+                         {"sources": [], "sites": [], "parses": [], "defaultSiteId": ""})
 
     def test_library_non_object_rejected(self):
         for bad in ("x", 1, [], None):

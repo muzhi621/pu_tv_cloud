@@ -380,20 +380,75 @@ export async function countBundleDevices(env, bundleIds = []) {
   return devices.filter((entry) => entry && wanted.has(entry.packageId)).length;
 }
 
+/* ---------------- 网盘账号库 ---------------- */
+
 /**
- * 统计「引用了这些库 id 且未锁定」的设备台数。
- * 只读不写：写库不应该顺带改设备文档，真正的生效发生在设备下次 GET。
+ * 全局网盘账号库：Cookie 与 prefs 键名存在这里，设备/套餐只保留 id 引用。
  *
- * 并发上限（2026-11-16）：人是管理操作，几百台设备时一次发几百个 KV 读会
- * 瞬间打爆边缘连接池。改为分批串行、批内并行（CONCURRENCY 批），总 IO 次数
- * 不变但峰值可控。真正消除 N+1 需要在注册表冗余设备引用的库 id，但那要改
- * 写入路径且存在渲染快照与注册表不一致的风险，管理路径低频，暂不做。
+ * 与资源库一样按 revision 做乐观锁；账号数量是个位数级别，整库重写没有压力。
+ * 值在写入前已由 _lib/pan.js 加密（`v1:` 前缀），本层不碰明文。
  */
+const KEY_PAN = 'pan_current';
+
+export async function readPanLibrary(env) {
+  const db = await backend(env);
+  const value = await db.getJSON(KEY_PAN);
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return { schemaVersion: 1, revision: 0, updatedAt: '', accounts: [] };
+  }
+  if (!Array.isArray(value.accounts)) value.accounts = [];
+  return value;
+}
+
+export async function writePanLibrary(env, library, expectedRevision) {
+  const db = await backend(env);
+  const current = (await db.getJSON(KEY_PAN)) || { revision: 0, accounts: [] };
+  const currentRevision = Number.isInteger(current.revision) ? current.revision : 0;
+  if (currentRevision !== expectedRevision) throw new Conflict(current);
+  const next = {
+    schemaVersion: 1,
+    revision: expectedRevision + 1,
+    updatedAt: nowIso(),
+    accounts: Array.isArray(library.accounts) ? library.accounts : [],
+  };
+  await db.put(KEY_PAN, JSON.stringify(next));
+  return next;
+}
+
+/* ---------------- 扫码登录会话 ---------------- */
+
+/**
+ * 扫码会话（`pan_login_<id>`）：保存 token/uid/sign 这类**短期**中间态。
+ *
+ * 边缘函数无状态，start 与 poll 是两个独立请求，只能落盘；10 分钟过期，
+ * 每次轮询顺带清理（没有 delete API，用写 null 表示已失效）。
+ */
+const KEY_PAN_LOGIN = (id) => `pan_login_${id}`;
+export const PAN_LOGIN_TTL_MS = 10 * 60 * 1000;
+
+export async function writePanSession(env, id, value) {
+  await writeMeta(env, KEY_PAN_LOGIN(id), value);
+  return value;
+}
+
+export async function readPanSession(env, id) {
+  const value = await readMeta(env, KEY_PAN_LOGIN(id));
+  if (!value || typeof value !== 'object') return null;
+  if (!value.expiresAt || Date.parse(value.expiresAt) < Date.now()) return null;
+  return value;
+}
+
+export async function dropPanSession(env, id) {
+  await writeMeta(env, KEY_PAN_LOGIN(id), null);
+}
+
+/** 统计「引用了这些库 id 且未锁定」的设备台数。 */
 export async function countAffectedDevices(env, refs = {}) {
   const packageIds = new Set(refs.packageIds || []);
   const sourceIds = new Set(refs.sourceIds || []);
   const siteIds = new Set(refs.siteIds || []);
-  if (!packageIds.size && !sourceIds.size && !siteIds.size) return 0;
+  const panAccountIds = new Set(refs.panAccountIds || []);
+  if (!packageIds.size && !sourceIds.size && !siteIds.size && !panAccountIds.size) return 0;
 
   const db = await backend(env);
   const devices = ((await db.getJSON(KEY_DEVICES)) || []).filter((entry) => entry && entry.id);
@@ -403,13 +458,16 @@ export async function countAffectedDevices(env, refs = {}) {
     if (!sections) return false;
     const iptv = sections.iptv || {};
     const vod = sections.vod || {};
+    const pan = sections.pan || {};
     const iptvHit = iptv.lockLibrary !== true
       && Array.isArray(iptv.packageIds)
       && iptv.packageIds.some((id) => packageIds.has(id));
     const vodHit = vod.lockLibrary !== true
       && ((Array.isArray(vod.sourceIds) && vod.sourceIds.some((id) => sourceIds.has(id)))
         || (Array.isArray(vod.siteIds) && vod.siteIds.some((id) => siteIds.has(id))));
-    return iptvHit || vodHit;
+    const panHit = Array.isArray(pan.accountIds)
+      && pan.accountIds.some((id) => panAccountIds.has(id));
+    return iptvHit || vodHit || panHit;
   };
   const CONCURRENCY = 20;
   let count = 0;

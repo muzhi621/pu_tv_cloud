@@ -38,6 +38,7 @@
       <button data-tab="iptv-lib" role="tab" aria-selected="false">IPTV 源</button>
       <button data-tab="iptv-plan" role="tab" aria-selected="false">IPTV 套餐</button>
       <button data-tab="vod-lib" role="tab" aria-selected="false">TVBox 源</button>
+      <button data-tab="pan-lib" role="tab" aria-selected="false">网盘配置</button>
       <button data-tab="update-lib" role="tab" aria-selected="false">在线更新</button>
       <button data-tab="devices" role="tab" aria-selected="false">终端管理</button>
     </nav>
@@ -99,6 +100,15 @@
     </form>
   </div>
 
+  <!--
+    网盘扫码登录：二维码在浏览器本地渲染（内容来自云端接口），
+    扫码确认后由云端换 Cookie 并建号，终端不需要参与。
+  -->
+  <div id="panLogin" class="login-mask" hidden>
+    <div id="panLoginCard" class="plan-picker-card"></div>
+  </div>
+
+  <script src="/qrcode.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

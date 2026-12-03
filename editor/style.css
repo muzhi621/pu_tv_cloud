@@ -696,3 +696,30 @@ body.login-page #toast { display: none; }
 .preview-num { min-width: 26px; text-align: right; color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
 .preview-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .preview-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+
+/* ---------------- 网盘账号库 / 扫码登录 ---------------- */
+
+/* 二维码区：白底是必须的——二维码在深色卡片上扫不出来。 */
+.pan-qr {
+  display: flex; align-items: center; justify-content: center;
+  padding: 14px; margin: 4px 0;
+  background: #fff; border-radius: var(--radius-md);
+}
+.pan-qr-img { width: 240px; height: 240px; display: block; image-rendering: pixelated; }
+.pan-login-state { margin: 0; font-size: 13px; color: var(--muted-foreground); }
+.pan-login-state.err { color: var(--danger, #d64545); }
+.pan-debug { font-size: 12px; }
+.pan-debug pre {
+  max-height: 160px; overflow: auto; padding: 8px;
+  background: color-mix(in oklch, var(--foreground) 5%, transparent);
+  border-radius: 6px; white-space: pre-wrap; word-break: break-all;
+}
+/* 高级 / 手工区：默认折叠，展开后和 df-field 一样排。 */
+.pan-advanced, .pan-manual { margin: 10px 0; }
+.pan-advanced summary { cursor: pointer; font-size: 13px; color: var(--muted-foreground); }
+.pan-manual {
+  display: flex; flex-direction: column; gap: 8px;
+  padding: 12px; border: 1px solid var(--border); border-radius: var(--radius-md);
+}
+.pan-actions { display: flex; gap: 4px; flex-wrap: wrap; }
+.pan-reveal textarea { resize: vertical; }

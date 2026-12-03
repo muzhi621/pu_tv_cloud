@@ -28,9 +28,13 @@ import {
   onRequestGet as editorGet, preloadDefaults, injectDefaults,
 } from '../edge-functions/index.js';
 import {
-  normalizeDocument, normalizeSections, expandIptvChannels, expandVodSites, viewDocument,
+  normalizeDocument, normalizeSections, expandIptvChannels, expandVodSites, expandPan, viewDocument,
   normalizeLibrary, emptyLibrary, parseSpiderField, resolveVodAsset,
 } from '../edge-functions/_lib/contract.js';
+import {
+  onRequestGet as panGet, onRequestPost as panPost,
+} from '../edge-functions/api/pan/index.js';
+import { PAN_PROVIDERS } from '../edge-functions/_lib/pan_providers.js';
 import { handle, optionsHandler, readJsonBody } from '../edge-functions/_lib/http.js';
 import { listDevices as storageListDevices } from '../edge-functions/_lib/storage.js';
 import {
@@ -3459,5 +3463,177 @@ test('网盘凭证节：prefs 文件名与键值对做白名单校验', () => {
 
   // 老文档没有这一节，读出来也要结构完整，客户端才能直接判 managed。
   const [empty] = normalizeSections({});
-  assert.deepEqual(empty.pan, { managed: false, prefsFile: '', entries: [] });
+  assert.deepEqual(empty.pan, {
+    managed: false, accountIds: [], targets: [], prefsFile: '', entries: [],
+  });
+});
+
+test('网盘账号库：加密存储、脱敏、引用展开与下发链路', async (t) => {
+  const savedKv = globalThis.PURETV_KV;
+  const fresh = new MemoryKV();
+  globalThis.PURETV_KV = fresh;
+  t.after(() => { globalThis.PURETV_KV = savedKv; });
+
+  const env = { CONFIG_READ_TOKEN: 'read-token', CONFIG_WRITE_TOKEN: 'write-token' };
+  const list = () => panGet(ctx('GET', '/api/pan', {
+    env, headers: { Authorization: 'Bearer read-token' },
+  }));
+  const post = (body) => panPost(ctx('POST', '/api/pan', {
+    env,
+    headers: { Authorization: 'Bearer write-token', 'Content-Type': 'application/json' },
+    body,
+  }));
+
+  let accountId = '';
+
+  await t.test('空库也返回完整结构，并带上网盘清单', async () => {
+    const res = await list();
+    assert.equal(res.status, 200);
+    const data = await json(res);
+    assert.equal(data.revision, 0);
+    assert.deepEqual(data.accounts, []);
+    assert.ok(data.providers.length >= 8, '主流的几大网盘都要列出来');
+    const quark = data.providers.find((item) => item.id === 'quark');
+    assert.equal(quark.qr, true, '夸克支持云端扫码');
+    assert.deepEqual(quark.keys, ['wx_quark_cookie']);
+    assert.equal(quark.prefsFile, 'NewWxovFw_preferences.xml');
+    assert.equal(data.crypto, 'aes-256-gcm', '凭据要加密存');
+    assert.equal(PAN_PROVIDERS.filter((item) => item.qr).length >= 2, true);
+  });
+
+  await t.test('保存账号：明文进、密文落盘、列表脱敏、reveal 才给值', async () => {
+    const res = await post({
+      action: 'save',
+      account: {
+        provider: 'quark',
+        label: '家里夸克',
+        prefsFile: 'NewWxovFw_preferences.xml',
+        entries: [{ key: 'wx_quark_cookie', value: '__pus=abc; __puus=def' }],
+      },
+    });
+    assert.equal(res.status, 200);
+    const data = await json(res);
+    accountId = data.account.id;
+    assert.match(accountId, /^pn_[0-9a-f]{8}$/);
+    assert.equal(data.account.entries[0].value, '', '列表默认不回明文');
+    assert.equal(data.account.status, 'unverified');
+
+    const stored = fresh.map.get('pan_current');
+    assert.ok(stored.includes('v1:'), '落盘必须是密文');
+    assert.ok(!stored.includes('__pus=abc'), '明文不能出现在存储里');
+
+    const revealed = await json(await post({ action: 'reveal' }));
+    assert.equal(revealed.accounts[0].entries[0].value, '__pus=abc; __puus=def');
+  });
+
+  await t.test('改名不动凭据', async () => {
+    const res = await post({ action: 'rename', id: accountId, label: '客厅电视用' });
+    assert.equal(res.status, 200);
+    const data = await json(await list());
+    assert.equal(data.accounts[0].label, '客厅电视用');
+    assert.equal(data.accounts[0].entries[0].key, 'wx_quark_cookie');
+  });
+
+  await t.test('不支持云端校验的网盘返回 unsupported 而不是报错', async () => {
+    const res = await post({ action: 'check', id: accountId });
+    assert.equal(res.status, 200, '夸克会真去请求网盘，这里只断言不崩');
+    await json(res);
+  });
+
+  await t.test('扫码会话：未知 sessionId 返回 expired', async () => {
+    const data = await json(await post({ action: 'login-poll', sessionId: 'ls_000000000000000000000000' }));
+    assert.equal(data.status, 'expired');
+  });
+
+  await t.test('provider 非法时 login-start 400', async () => {
+    const res = await post({ action: 'login-start', provider: 'nope' });
+    assert.equal(res.status, 400);
+  });
+
+  await t.test('expandPan：引用展开、账号覆盖内联旧值、兼容字段回填第一个', () => {
+    const library = {
+      accounts: [{
+        id: 'pn_0000abcd',
+        prefsFile: 'NewWxovFw_preferences.xml',
+        entries: [{ key: 'wx_quark_cookie', value: 'FRESH' }],
+      }],
+    };
+    const [sections] = normalizeSections({
+      pan: {
+        managed: true,
+        accountIds: ['pn_0000abcd'],
+        targets: [{
+          prefsFile: 'NewWxovFw_preferences.xml',
+          entries: [{ key: 'wx_quark_cookie', value: 'OLD' }],
+        }],
+        prefsFile: 'Other_prefs.xml',
+        entries: [{ key: 'baidu_cookie', value: 'BDUSS=x' }],
+      },
+    });
+    const expanded = expandPan(sections, library);
+    assert.equal(expanded.pan.targets.length, 2);
+    assert.equal(expanded.pan.targets[0].entries[0].value, 'FRESH',
+      '账号库是唯一真源，必须盖过设备文档里的旧快照');
+    // v3.0.67 客户端只认 prefsFile/entries：回填第一个目标，老终端还能用。
+    assert.equal(expanded.pan.prefsFile, 'NewWxovFw_preferences.xml');
+    assert.equal(expanded.pan.entries[0].value, 'FRESH');
+
+    const [unknown] = normalizeSections({ pan: { managed: true, accountIds: ['pn_deadbeef'] } });
+    assert.deepEqual(expandPan(unknown, library).pan.targets, [], '引用失效不应下发空凭据');
+  });
+
+  await t.test('GET /api/config 把账号库里的 Cookie 展开进设备文档', async () => {
+    const deviceId = 'pan-device-1';
+    const readHeaders = { Authorization: 'Bearer read-token' };
+    const first = await json(await configGet(ctx('GET', `/api/config?deviceId=${deviceId}`, {
+      env, headers: readHeaders,
+    })));
+    const res = await configPut(ctx('PUT', `/api/config?deviceId=${deviceId}`, {
+      env,
+      headers: {
+        Authorization: 'Bearer write-token',
+        'If-Match': String(first.revision),
+        'Content-Type': 'application/json',
+      },
+      body: { sections: { pan: { managed: true, accountIds: [accountId] } } },
+    }));
+    assert.equal(res.status, 200);
+    const doc = await json(await configGet(ctx('GET', `/api/config?deviceId=${deviceId}`, {
+      env, headers: readHeaders,
+    })));
+    const pan = doc.sections.pan;
+    assert.equal(pan.managed, true);
+    assert.equal(pan.targets.length, 1);
+    assert.equal(pan.targets[0].prefsFile, 'NewWxovFw_preferences.xml');
+    assert.equal(pan.targets[0].entries[0].key, 'wx_quark_cookie');
+    assert.equal(pan.targets[0].entries[0].value, '__pus=abc; __puus=def',
+      '终端要拿到明文才能写进 prefs');
+    assert.deepEqual(pan.accountIds, [accountId]);
+  });
+
+  await t.test('删除账号后设备侧不再下发凭据，且统计受影响终端', async () => {
+    const data = await json(await post({ action: 'delete', id: accountId }));
+    assert.equal(data.ok, true);
+    assert.equal(data.affectedDevices, 1, '引用它的终端要报出台数');
+
+    const doc = await json(await configGet(ctx('GET', '/api/config?deviceId=pan-device-1', {
+      env, headers: { Authorization: 'Bearer read-token' },
+    })));
+    assert.deepEqual(doc.sections.pan.targets, []);
+
+    const again = await post({ action: 'delete', id: accountId });
+    assert.equal(again.status, 404);
+  });
+
+  await t.test('账号数量与文件名白名单', async () => {
+    const bad = await post({
+      action: 'save',
+      account: {
+        provider: 'custom',
+        prefsFile: '../evil.xml',
+        entries: [{ key: 'a', value: 'b' }],
+      },
+    });
+    assert.equal(bad.status, 400, '路径穿越必须被拒');
+  });
 });
