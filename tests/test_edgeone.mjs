@@ -3526,6 +3526,27 @@ test('网盘账号库：加密存储、脱敏、引用展开与下发链路', as
     assert.equal(revealed.accounts[0].entries[0].value, '__pus=abc; __puus=def');
   });
 
+  await t.test('明文视图 GET ?reveal=1 必须用写令牌', async () => {
+    // 读令牌会随终端下发，反编译 APK 就能拿到。若它也能取明文，
+    // 等于把全部账号的 Cookie 明文交给任意一台终端。
+    const denied = await panGet(ctx('GET', '/api/pan?reveal=1', {
+      env, headers: { Authorization: 'Bearer read-token' },
+    }));
+    assert.equal(denied.status, 401, '读令牌不能取明文');
+
+    const allowed = await panGet(ctx('GET', '/api/pan?reveal=1', {
+      env, headers: { Authorization: 'Bearer write-token' },
+    }));
+    assert.equal(allowed.status, 200);
+    const data = await json(allowed);
+    assert.equal(data.accounts[0].entries[0].value, '__pus=abc; __puus=def');
+    assert.equal(data.accounts[0].masked, false);
+
+    // 默认列表（不带 reveal）仍然只要读令牌，终端拉配置不受影响。
+    const plain = await json(await list());
+    assert.equal(plain.accounts[0].entries[0].value, '');
+  });
+
   await t.test('改名不动凭据', async () => {
     const res = await post({ action: 'rename', id: accountId, label: '客厅电视用' });
     assert.equal(res.status, 200);

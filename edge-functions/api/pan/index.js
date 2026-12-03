@@ -74,10 +74,13 @@ function listView(library) {
 
 export async function onRequestGet(context) {
   return handle(context, async ({ env, request }) => {
-    await requireAuth(request, env, 'read');
     const url = new URL(request.url);
+    const wantReveal = url.searchParams.get('reveal') === '1';
+    // 明文视图必须走写令牌：读令牌会随终端下发（AGP 里能反编译出来），
+    // 若它也能 reveal，等于把全部账号的 Cookie 明文交给任意一台终端。
+    await requireAuth(request, env, wantReveal ? 'write' : 'read');
     const library = await readPanLibrary(env);
-    if (url.searchParams.get('reveal') === '1') {
+    if (wantReveal) {
       // 明文只在显式请求时返回：默认列表页不需要，也不该在浏览器里长期驻留。
       const opened = await revealPanLibrary(env, library);
       return send({
