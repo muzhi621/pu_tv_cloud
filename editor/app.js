@@ -4693,6 +4693,8 @@ function onPanAction(button) {
   const id = button.dataset.id || '';
   if (kind === 'refresh') { loadPan(true).then(render); return; }
   if (kind === 'goto-lib') {
+    // 从单终端抽屉跳过去时先把抽屉关掉，否则切了页抽屉还盖在上面。
+    if (state.extraMode) { state.extraMode = null; renderExtra(); }
     state.activeTab = 'pan-lib';
     render();
     ensureRemoteData('pan-lib').catch(() => null);
@@ -6078,6 +6080,10 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   $('extra').addEventListener('click', (event) => {
+    // 单终端抽屉复用 panel 里的网盘块（勾账号 / 去网盘配置 / 刷新账号库），
+    // 这些按钮带的是 data-pan，必须在这里也接一次，否则抽屉里点了没反应。
+    const panButton = event.target.closest('button[data-pan]');
+    if (panButton) { onPanAction(panButton); return; }
     const libButton = event.target.closest('button[data-lib]');
     if (libButton) { onLibraryAction(libButton); return; }
     const button = event.target.closest('button[data-extra]');
@@ -6092,6 +6098,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   // 单终端全设置面板：所有字段用 data-df 路径直接写进当前设备文档。
   $('extra').addEventListener('change', (event) => {
+    if (event.target.dataset.panInput) { onPanFormInput(event.target); return; }
     applyDfControl(event.target);
   });
 
