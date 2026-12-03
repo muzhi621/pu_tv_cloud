@@ -13,7 +13,7 @@ import { SEED, CATALOG, SCHEMA_VERSION } from './data.js';
 export { SCHEMA_VERSION };
 export { CATALOG };
 
-export const SECTION_KEYS = ['navigation', 'startup', 'update', 'iptv', 'vod'];
+export const SECTION_KEYS = ['navigation', 'startup', 'update', 'iptv', 'vod', 'pan'];
 const MAX_TEXT_LEN = 20000;
 const MAX_LIST_ITEMS = 200;
 /** 单份配置文档必须能塞进 Edge Functions 的请求体上限，频道列表要设硬上限。 */
@@ -118,6 +118,24 @@ export const MAX_VOD_SITES_PER_SOURCE = 200;
 /** jx 解析接口条数上限：一份配置通常 4~10 条，20 足够且不会撑大文档。 */
 export const MAX_VOD_PARSES = 20;
 export const MAX_LIBRARY_BYTES = MAX_DOCUMENT_BYTES;
+
+/**
+ * 网盘凭证下发（sections.pan）上限。
+ *
+ * 第三方 jar 把各网盘登录态存在自己的 SharedPreferences 里（实测键名形如
+ * wx_quark_cookie / baidu_cookie），不走 ext、也不写 WebView CookieStore。
+ * 想「云端配一次、终端不扫码」，只能把这份键值原样下发、由客户端在初始化
+ * spider 之前写回同名 prefs 文件。所以这里做成纯数据驱动：文件名 + 键值对，
+ * 不写死任何 jar 私有名，换 jar 只改配置。
+ */
+export const MAX_PAN_ENTRIES = 30;
+export const MAX_PAN_KEY_LEN = 80;
+/** Cookie 会长到几 KB（夸克 400+ 字符），留足余量。 */
+export const MAX_PAN_VALUE_LEN = 8192;
+/** 只接受 shared_prefs 目录下的单个 .xml 文件名：禁止 `/` 与 `..`。 */
+export const PAN_PREFS_FILE_RE = /^[A-Za-z0-9_.-]{1,60}\.xml$/;
+const PAN_KEY_RE = /^[A-Za-z0-9_.-]{1,80}$/;
+
 /** 库内 id 由编辑器生成，格式固定，便于设备侧引用时做正则校验。 */
 const LIB_SOURCE_ID_RE = /^s_[0-9a-f]{8}$/;
 const LIB_PACKAGE_ID_RE = /^pkg_[0-9a-f]{8}$/;
@@ -213,12 +231,29 @@ export function ensureVodSection(sections) {
   return sections;
 }
 
+/** 网盘凭证节默认值：老文档没有这一节，读出时按此补齐。 */
+export const DEFAULT_PAN = {
+  managed: false,
+  // 目标文件名（shared_prefs 目录下），例如 NewWxovFw_preferences.xml。
+  prefsFile: '',
+  // [{ key, value }]：原样写回 prefs 的键值对。
+  entries: [],
+};
+
 /**
  * data.js 由脚本从 config/ 生成，暂不包含资源库相关字段；
  * 这里在运行时补齐，保证老文档/新种子读出来结构一致，客户端不必判空。
  */
 export function ensureSectionDefaults(sections) {
   ensureVodSection(sections);
+  if (sections && typeof sections === 'object' && !Array.isArray(sections)) {
+    const pan = sections.pan;
+    if (!pan || typeof pan !== 'object' || Array.isArray(pan)) {
+      sections.pan = clone(DEFAULT_PAN);
+    } else if (!Array.isArray(pan.entries)) {
+      pan.entries = [];
+    }
+  }
   const iptv = sections && sections.iptv;
   if (iptv && typeof iptv === 'object' && !Array.isArray(iptv)) {
     if (!Array.isArray(iptv.packageIds)) iptv.packageIds = [];
@@ -786,6 +821,59 @@ function normalizeRequestHeaders(value, field, warnings) {
   return out;
 }
 
+/**
+ * 网盘凭证节：prefs 文件名 + 键值对，客户端据此写回 jar 的 SharedPreferences。
+ *
+ * 刻意不校验「这个键是不是某网盘的 Cookie」——那是 jar 的私有实现，换 jar
+ * 就换一套键名。云端只做结构与安全校验，语义交给使用者。
+ */
+function normalizePan(part, warnings) {
+  const base = clone(DEFAULT_PAN);
+  base.managed = bool(part.managed, false, 'pan.managed');
+
+  const prefs = str(part.prefsFile, '', 'pan.prefsFile', 64);
+  if (prefs && !PAN_PREFS_FILE_RE.test(prefs)) {
+    warnings.push('pan.prefsFile: 只接受 shared_prefs 目录下的 .xml 文件名，已忽略');
+    base.prefsFile = '';
+  } else {
+    base.prefsFile = prefs;
+  }
+
+  const rawEntries = part.entries;
+  const entries = [];
+  if (Array.isArray(rawEntries)) {
+    if (rawEntries.length > MAX_PAN_ENTRIES) {
+      warnings.push(`pan.entries: 超过 ${MAX_PAN_ENTRIES} 条上限，已截断`);
+    }
+    rawEntries.slice(0, MAX_PAN_ENTRIES).forEach((item, index) => {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) {
+        warnings.push(`pan.entries[${index}]: 必须是对象，已忽略`);
+        return;
+      }
+      const key = str(item.key, '', `pan.entries[${index}].key`, MAX_PAN_KEY_LEN);
+      if (!key) {
+        warnings.push(`pan.entries[${index}]: 缺少 key，已忽略`);
+        return;
+      }
+      if (!PAN_KEY_RE.test(key)) {
+        warnings.push(`pan.entries[${index}].key: 只允许字母数字与 _ . -，已忽略`);
+        return;
+      }
+      // Cookie 偶尔带换行/制表符：prefs 存得下，但回填到 HTTP 头就是 CRLF 注入面。
+      const raw = item.value === undefined || item.value === null ? '' : String(item.value);
+      entries.push({ key, value: raw.replace(CONTROL_CHARS_RE, '').trim().slice(0, MAX_PAN_VALUE_LEN) });
+    });
+  } else if (rawEntries !== undefined && rawEntries !== null) {
+    throw new ConfigError('pan.entries 必须是数组');
+  }
+  base.entries = entries;
+
+  if (base.managed && !(base.prefsFile && base.entries.length)) {
+    warnings.push('pan: managed 为 true 但缺少 prefsFile 或 entries，终端会忽略该节');
+  }
+  return base;
+}
+
 function normalizeIptv(part, warnings) {
   const base = clone(SEED.sections.iptv);
   if (!Array.isArray(base.selectedPackageIds)) base.selectedPackageIds = [];
@@ -1300,6 +1388,7 @@ const NORMALIZERS = {
   update: normalizeUpdate,
   iptv: normalizeIptv,
   vod: normalizeVod,
+  pan: normalizePan,
 };
 
 export function normalizeSections(raw) {

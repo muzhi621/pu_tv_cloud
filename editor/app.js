@@ -3945,6 +3945,42 @@ async function clearUpdateFile(abi) {
   }
 }
 
+/**
+ * 网盘凭证输入：prefsFile 直接写，entries 是一段 JSON 文本。
+ *
+ * 输入过程中可能是半截 JSON，解析失败就不动模型——等服务端在保存时给出
+ * 明确报错，而不是在这里把用户敲到一半的内容清空。
+ */
+function onPanFormInput(target) {
+  if (!state.doc || !isObj(state.doc.sections)) return;
+  if (!isObj(state.doc.sections.pan)) {
+    state.doc.sections.pan = { managed: false, prefsFile: '', entries: [] };
+  }
+  const pan = state.doc.sections.pan;
+  const kind = target.dataset.panInput;
+  if (kind === 'prefsFile') {
+    pan.prefsFile = String(target.value || '').trim().slice(0, 64);
+    pan.managed = true;
+    markDirty();
+    return;
+  }
+  if (kind === 'entries') {
+    try {
+      const parsed = JSON.parse(target.value || '[]');
+      if (!Array.isArray(parsed)) return;
+      pan.entries = parsed
+        .filter((item) => item && typeof item === 'object' && !Array.isArray(item))
+        .map((item) => ({
+          key: String(item.key == null ? '' : item.key),
+          value: String(item.value == null ? '' : item.value),
+        }));
+      // 有内容就顺手打开「云端接管本节」，少一个「填了却没生效」的坑。
+      if (pan.entries.length || pan.prefsFile) pan.managed = true;
+      markDirty();
+    } catch (_) { /* 等用户把 JSON 写完 */ }
+  }
+}
+
 /** 资源库输入：只写模型 + 点亮「未保存」，不重绘（重绘会抢走输入焦点）。 */
 function onLibraryInput(target) {
   const kind = target.dataset.libInput;
@@ -4201,6 +4237,32 @@ function deviceIptvBlock() {
 }
 
 /** 单终端 TVBox 区：勾选库源（整源）与具体站点 + 锁定开关。 */
+/**
+ * 网盘凭证下发：把 jar 私有 SharedPreferences 里的登录态交给云端统一管理。
+ *
+ * 目标是「云端配一次、终端不扫码」：终端在初始化 spider 之前，把这里的键值
+ * 原样写回同名 prefs 文件。键名是 jar 的私有实现，编辑器不猜语义，只做 JSON
+ * 的宽松解析；白名单（文件名 / 键名 / 值长度）在服务端契约里校验。
+ */
+function devicePanBlock() {
+  const pan = isObj(state.doc.sections.pan) ? state.doc.sections.pan : {};
+  const entriesJson = JSON.stringify(arr(pan.entries), null, 2);
+  return dfCheck('pan.managed', '云端接管本节')
+    + '<label class="df-field"><span>prefs 文件名（shared_prefs 目录下）</span>'
+    + '<input type="text" data-pan-input="prefsFile" value="'
+    + esc(pan.prefsFile || '') + '" placeholder="NewWxovFw_preferences.xml"></label>'
+    + '<label class="df-field"><span>键值对 JSON</span>'
+    + '<textarea rows="8" data-pan-input="entries" style="font-family:monospace"'
+    + ' placeholder="[{&quot;key&quot;:&quot;wx_quark_cookie&quot;,&quot;value&quot;:&quot;...&quot;}]">'
+    + esc(entriesJson) + '</textarea></label>'
+    + '<p class="meta">终端在 <b>初始化 spider 之前</b>把这些键写进 '
+    + '<code>shared_prefs/&lt;文件名&gt;</code>，打开影音时已经是登录状态，'
+    + '不必在电视上扫码。<br>取值来源：在任意一台终端扫码登录一次 → 诊断页点'
+    + '「导出网盘凭证」→ 把生成的 JSON 原样粘到这里。<br>'
+    + '<b>Cookie 是账号凭据</b>：内容随设备配置一起存储，只对持有读令牌的人可见；'
+    + '换账号或换 jar 时记得回来更新。</p>';
+}
+
 function deviceVodBlock() {
   const sources = libraryVodSources();
   const sites = libraryVodSites();
@@ -4607,6 +4669,8 @@ function sectionsFormHtml() {
     + '</div>'
 
     + '<div class="df-block"><h3>TVBox 站点下发</h3>' + deviceVodBlock() + '</div>'
+
+    + '<div class="df-block"><h3>网盘凭证下发</h3>' + devicePanBlock() + '</div>'
 
     + '</div>';
 }
@@ -5193,6 +5257,7 @@ document.addEventListener('DOMContentLoaded', () => {
   });
   $('panel').addEventListener('input', (event) => {
     const target = event.target;
+    if (target.dataset.panInput) { onPanFormInput(target); return; }
     if (target.dataset.updInput || target.dataset.updUrl) { onUpdateFormInput(target); return; }
     if (target.dataset.libInput) {
       // 文件选择走 change，避免 input + change 重复读取同一份文件。

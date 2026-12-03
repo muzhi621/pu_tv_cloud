@@ -23,7 +23,7 @@ from typing import Any
 from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
 SCHEMA_VERSION = 1
-SECTION_KEYS = ("navigation", "startup", "update", "iptv", "vod")
+SECTION_KEYS = ("navigation", "startup", "update", "iptv", "vod", "pan")
 MAX_TEXT_LEN = 20000
 MAX_LIST_ITEMS = 200
 
@@ -96,6 +96,23 @@ MAX_IPTV_HEADER_LIMITS: tuple[tuple[str, int], ...] = (
     ("referer", 500),
     ("cookie", 2000),
 )
+
+# ---- 网盘凭证下发（sections.pan）------------------------------------------
+# 第三方 jar 把各网盘的登录态存在自己的 SharedPreferences 里（实测键名形如
+# wx_quark_cookie / baidu_cookie），既不走 ext 也不写 WebView CookieStore。
+# 想做到「云端配一次、终端不扫码」，唯一稳的办法就是把这份键值原样下发、
+# 由客户端在初始化 spider 之前写回同名 prefs 文件。
+# 因此这里完全按「数据驱动」设计：文件名 + 键值对，不写死任何 jar 私有名。
+MAX_PAN_ENTRIES = 30
+MAX_PAN_KEY_LEN = 80
+# Cookie 会长到几 KB（夸克 400+ 字符，百度 BDUSS 也不短），留足余量。
+MAX_PAN_VALUE_LEN = 8192
+# 只接受 shared_prefs 目录下的单个 .xml 文件名：禁止路径分隔符与 `..`，
+# 免得编辑器一个笔误变成「往任意路径写文件」。
+_PAN_PREFS_FILE_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,60}\.xml$")
+_PAN_KEY_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,80}$")
+
+DEFAULT_PAN: dict = {"managed": False, "prefsFile": "", "entries": []}
 
 
 
@@ -247,6 +264,12 @@ def ensure_section_defaults(sections: dict) -> dict:
     vod = sections.get("vod")
     if not isinstance(vod, dict):
         sections["vod"] = copy.deepcopy(DEFAULT_VOD)
+    # 网盘凭证：老文档没有这一节，补空结构让客户端/编辑器可以直接判 managed。
+    pan = sections.get("pan")
+    if not isinstance(pan, dict):
+        sections["pan"] = copy.deepcopy(DEFAULT_PAN)
+    elif not isinstance(pan.get("entries"), list):
+        pan["entries"] = []
     iptv = sections.get("iptv")
     if isinstance(iptv, dict):
         if not isinstance(iptv.get("packageIds"), list):
@@ -896,6 +919,54 @@ def _normalize_request_headers(value: Any, warnings: list[str], field: str) -> d
             warnings.append("%s.%s: 已移除换行/控制字符或超出 %d 字符上限" % (field, key, limit))
         out[key] = cleaned
     return out
+
+
+def normalize_pan(part: dict, warnings: list[str]) -> dict:
+    """网盘凭证节：prefs 文件名 + 键值对，客户端据此写回 jar 的 SharedPreferences。
+
+    刻意不校验「这个键是不是某网盘的 Cookie」——那是 jar 的私有实现，
+    换一个 jar 就换一套键名。云端只做结构与安全校验，语义交给使用者，
+    这样同一套契约既能下发夸克，也能下发后续任何网盘。
+    """
+    base = copy.deepcopy(DEFAULT_PAN)
+    base["managed"] = _bool(part.get("managed"), False, "pan.managed")
+
+    prefs = _str(part.get("prefsFile"), "", "pan.prefsFile", 64)
+    if prefs and not _PAN_PREFS_FILE_RE.match(prefs):
+        warnings.append("pan.prefsFile: 只接受 shared_prefs 目录下的 .xml 文件名，已忽略")
+        prefs = ""
+    base["prefsFile"] = prefs
+
+    raw_entries = part.get("entries")
+    entries: list[dict] = []
+    if isinstance(raw_entries, list):
+        if len(raw_entries) > MAX_PAN_ENTRIES:
+            warnings.append("pan.entries: 超过 %d 条上限，已截断" % MAX_PAN_ENTRIES)
+        for index, item in enumerate(raw_entries[:MAX_PAN_ENTRIES]):
+            if not isinstance(item, dict):
+                warnings.append("pan.entries[%d]: 必须是对象，已忽略" % index)
+                continue
+            key = _str(item.get("key"), "", "pan.entries[%d].key" % index, MAX_PAN_KEY_LEN)
+            if not key:
+                warnings.append("pan.entries[%d]: 缺少 key，已忽略" % index)
+                continue
+            if not _PAN_KEY_RE.match(key):
+                warnings.append(
+                    "pan.entries[%d].key: 只允许字母数字与 _ . -，已忽略" % index)
+                continue
+            # Cookie 偶尔带换行/制表符：SharedPreferences 存得下，但回填到 HTTP 头
+            # 就是 CRLF 注入面，这里统一清掉控制字符。
+            raw_value = item.get("value")
+            value = "" if raw_value is None else str(raw_value)
+            value = _CONTROL_CHARS_RE.sub("", value).strip()[:MAX_PAN_VALUE_LEN]
+            entries.append({"key": key, "value": value})
+    elif raw_entries is not None:
+        raise ConfigError("pan.entries 必须是数组")
+    base["entries"] = entries
+
+    if base["managed"] and not (base["prefsFile"] and base["entries"]):
+        warnings.append("pan: managed 为 true 但缺少 prefsFile 或 entries，终端会忽略该节")
+    return base
 
 
 def normalize_iptv(part: dict, warnings: list[str]) -> dict:
@@ -1650,6 +1721,7 @@ _NORMALIZERS = {
     "update": normalize_update,
     "iptv": normalize_iptv,
     "vod": normalize_vod,
+    "pan": normalize_pan,
 }
 
 

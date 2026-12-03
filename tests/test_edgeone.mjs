@@ -117,7 +117,7 @@ test('EdgeOne 配置服务完整流程', async (t) => {
     assert.equal(doc.schemaVersion, 1);
     assert.equal(doc.revision, 0);
     assert.deepEqual(Object.keys(doc.sections).sort(),
-      ['iptv', 'navigation', 'startup', 'update', 'vod']);
+      ['iptv', 'navigation', 'pan', 'startup', 'update', 'vod']);
     assert.ok(!('sites' in doc.sections));
   });
 
@@ -2498,7 +2498,7 @@ test('下发套餐：终端只绑一个套餐，改套餐自动生效', async (t
     assert.deepEqual(data.usage, {});
   });
 
-  await t.test('PUT 自动补 id、补全五节 sections', async () => {
+  await t.test('PUT 自动补 id、补全六节 sections', async () => {
     const res = await putBundles({
       items: [{
         name: '客厅',
@@ -2514,7 +2514,7 @@ test('下发套餐：终端只绑一个套餐，改套餐自动生效', async (t
     assert.match(list.items[0].id, /^bd_[0-9a-f]{8}$/);
     assert.equal(list.items[0].name, '客厅');
     assert.deepEqual(Object.keys(list.items[0].sections).sort(),
-      ['iptv', 'navigation', 'startup', 'update', 'vod']);
+      ['iptv', 'navigation', 'pan', 'startup', 'update', 'vod']);
   });
 
   await t.test('未注册设备直接绑定会被逐台拒绝', async () => {
@@ -3426,4 +3426,38 @@ test('TVBox jx 解析接口随库下发，非法地址与重复项被剔除', ()
   const out = expandVodSites(sections, library);
   assert.deepEqual(out.vod.parses.map((item) => item.name), ['王', '设备自带'],
     '库里的接口优先、设备内联的补漏，按 url 去重');
+});
+
+test('网盘凭证节：prefs 文件名与键值对做白名单校验', () => {
+  const [sections, warnings] = normalizeSections({
+    pan: {
+      managed: true,
+      prefsFile: 'NewWxovFw_preferences.xml',
+      entries: [
+        { key: 'wx_quark_cookie', value: ' __puus=a; __kp=b\n' },
+        { key: 'pan_credential_quark', value: '{"a":"quark"}' },
+        { key: '../escape', value: 'x' },
+        { key: 'bad key', value: 'x' },
+        { value: 'no-key' },
+      ],
+    },
+  });
+  assert.equal(sections.pan.managed, true);
+  assert.equal(sections.pan.prefsFile, 'NewWxovFw_preferences.xml');
+  assert.deepEqual(sections.pan.entries.map((item) => item.key),
+    ['wx_quark_cookie', 'pan_credential_quark']);
+  assert.equal(sections.pan.entries[0].value, '__puus=a; __kp=b',
+    '值里的换行/制表符要清掉，否则回填 HTTP 头就是 CRLF 注入');
+  assert.ok(warnings.some((item) => item.includes('pan.entries[2].key')));
+  assert.ok(warnings.some((item) => item.includes('pan.entries[3].key')));
+
+  // 路径穿越的文件名直接丢弃：这个值会拼成 shared_prefs 下的文件路径。
+  const [bad] = normalizeSections({
+    pan: { managed: true, prefsFile: '../evil.xml', entries: [{ key: 'a', value: 'b' }] },
+  });
+  assert.equal(bad.pan.prefsFile, '');
+
+  // 老文档没有这一节，读出来也要结构完整，客户端才能直接判 managed。
+  const [empty] = normalizeSections({});
+  assert.deepEqual(empty.pan, { managed: false, prefsFile: '', entries: [] });
 });
