@@ -1931,7 +1931,14 @@ function renderVodLibrary() {
       ? '<table class="device-table lib-table"><thead><tr><th>名称</th><th>配置 URL</th>'
         + '<th>下发模式</th><th>spider jar</th><th>站点数</th><th>添加时间</th><th></th></tr></thead>'
         + '<tbody>' + sourceRows + '</tbody></table>'
-      : '<p class="muted">还没有 TVBox 源，先在上面添加。</p>');
+      : '<p class="muted">还没有 TVBox 源，先在上面添加。</p>')
+    + '<h3>jx 解析接口（' + arr(doc.vod.parses).length + '）</h3>'
+    + '<p class="hint">网盘 / 盘搜类站点的播放地址常常要靠这些接口还原。'
+    + '随 TVBox 配置自动导入，也可以手工改。格式：<code>[{"name":"解析A","type":1,"url":"https://jx.example.com/?url="}]</code>；'
+    + 'type 1 = 网页型，0 = JSON 型。终端会先按 URL 编码拼参数，再按 Base64 重试。'
+    + '最多 ' + MAX_VOD_PARSES + ' 条，改完点「保存资源库」。</p>'
+    + '<textarea data-lib-input="vod-parses" rows="6" style="width:100%;font-family:monospace"'
+    + ' placeholder="[]">' + esc(JSON.stringify(arr(doc.vod.parses), null, 2)) + '</textarea>';
 }
 
 /**
@@ -3385,6 +3392,8 @@ function collectTvboxConfigs(json, baseUrl) {
 /** sites → 库站点；api 非 http(s)/csp_、key 缺失或重复都跳过并计数。 */
 const VOD_SITE_ID_RE = /^[A-Za-z0-9_:-]{1,96}$/;
 const MAX_VOD_SITES_PER_SOURCE = 200;
+/** 与 contract.js 的 MAX_VOD_PARSES 对齐。 */
+const MAX_VOD_PARSES = 20;
 const MAX_VOD_SITES = 500;
 const MAX_VOD_SOURCES = 20;
 const MAX_IPTV_PACKAGES = 12;
@@ -3554,10 +3563,29 @@ async function addVodSource() {
     };
     let sites = [];
     let skipped = 0;
+    // parses 不属于单个源，但一份订阅里常带 4~10 个 jx 接口；网盘/盘搜站
+    // 的播放全靠它们，导入时必须随站点一起入库。
+    let parses = [];
+    const seenParseUrls = new Set(arr(state.library.vod.parses).map((item) => item.url));
+    const mergeParses = (list) => {
+      for (const raw of arr(list)) {
+        if (!isObj(raw)) continue;
+        const link = String(raw.url == null ? '' : raw.url).trim();
+        if (!/^https?:\/\//i.test(link) || seenParseUrls.has(link)) continue;
+        if (parses.length >= MAX_VOD_PARSES) continue;
+        seenParseUrls.add(link);
+        parses.push({
+          name: String(raw.name == null ? '' : raw.name).trim().slice(0, 64) || link,
+          type: Number(raw.type) === 0 ? 0 : 1,
+          url: link.slice(0, 1000),
+        });
+      }
+    };
     const configs = collectTvboxConfigs(json, url);
     for (const cfg of configs) {
       if (cfg.name) names.push(cfg.name);
       mergeSpider(cfg.spider);
+      mergeParses(cfg.parses);
       const part = tvboxSitesFrom(cfg.sites, sourceId, seen, seenIds, cfg.spider);
       sites = sites.concat(part.sites);
       skipped += part.skipped;
@@ -3575,6 +3603,7 @@ async function addVodSource() {
         for (const cfg of collectTvboxConfigs(subJson, sub)) {
           if (cfg.name) names.push(cfg.name);
           mergeSpider(cfg.spider);
+          mergeParses(cfg.parses);
           const part = tvboxSitesFrom(cfg.sites, sourceId, seen, seenIds, cfg.spider);
           sites = sites.concat(part.sites);
           skipped += part.skipped;
@@ -3612,7 +3641,9 @@ async function addVodSource() {
       siteCount: sites.length, addedAt: nowIso(), note: '',
     });
     state.library.vod.sites.push(...sites);
+    state.library.vod.parses = arr(state.library.vod.parses).concat(parses).slice(0, MAX_VOD_PARSES);
     state.tvboxSummary = '已导入「' + name + '」：' + sites.length + ' 个站点'
+      + (parses.length ? '，' + parses.length + ' 个 jx 解析接口' : '')
       + (spiderJar ? '，spider jar 已识别' + (spiderMd5 ? '（含 md5 校验）' : '') : '，未发现 spider jar')
       + (ownJarCount ? '，' + ownJarCount + ' 个站点带站点级/族 jar' : '')
       + (needJar && !spiderJar ? '，有 ' + needJar + ' 个 csp_ 站点会缺 jar' : '')
@@ -3927,6 +3958,15 @@ function onLibraryInput(target) {
   if (!state.library) return;
   if (kind === 'append-target') { state.libAppendTo = target.value; return; }
   if (kind === 'epg-url') { state.library.iptv.epgUrl = target.value.trim().slice(0, 500); markLibraryDirty(); return; }
+  if (kind === 'vod-parses') {
+    // 输入过程中可能是半截 JSON，不重绘也不弹错；保存时由服务端合约做最终校验。
+    try {
+      const parsed = JSON.parse(target.value || '[]');
+      state.library.vod.parses = Array.isArray(parsed) ? parsed.slice(0, MAX_VOD_PARSES) : [];
+      markLibraryDirty();
+    } catch (_) { /* 等用户把 JSON 写完 */ }
+    return;
+  }
   const id = target.dataset.id;
   if (kind === 'pkg-name') {
     const pkg = arr(state.library.iptv.packages).find((item) => item.id === id);

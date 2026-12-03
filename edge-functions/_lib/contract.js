@@ -115,6 +115,8 @@ export const MAX_LIBRARY_SOURCES = 30;
 export const MAX_VOD_SOURCES = 20;
 export const MAX_VOD_SITES = 500;
 export const MAX_VOD_SITES_PER_SOURCE = 200;
+/** jx 解析接口条数上限：一份配置通常 4~10 条，20 足够且不会撑大文档。 */
+export const MAX_VOD_PARSES = 20;
 export const MAX_LIBRARY_BYTES = MAX_DOCUMENT_BYTES;
 /** 库内 id 由编辑器生成，格式固定，便于设备侧引用时做正则校验。 */
 const LIB_SOURCE_ID_RE = /^s_[0-9a-f]{8}$/;
@@ -197,6 +199,8 @@ export const DEFAULT_VOD = {
   // lockLibrary 为 true 时终端只认这两个字段，不再跟随资源库。
   sources: [],
   sites: [],
+  // TVBox 配置里的 parses（jx 解析接口）。网盘/盘搜类源离开它播不了。
+  parses: [],
   lockLibrary: false,
   libraryRevision: 0,
 };
@@ -1078,6 +1082,7 @@ function normalizeVod(part, warnings) {
   // expandVodSites 产物或编辑器写回来的，结构已经受控）。
   base.sources = inlineVodSources(part.sources, warnings);
   base.sites = inlineVodSites(part.sites, warnings);
+  base.parses = vodParses(part.parses, warnings, 'vod.parses');
   return base;
 }
 
@@ -1154,6 +1159,35 @@ function inlineVodSites(raw, warnings) {
 }
 
 /**
+ * jx 解析接口。TVBox 配置里叫 parses，type 1 网页型 / 0 JSON 型；
+ * 终端统一按「拼地址 → 从返回里找流」处理，这里只做字段白名单和长度裁剪。
+ */
+function vodParses(raw, warnings, label) {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) {
+    warnings.push(`${label}: 必须是数组，已忽略`);
+    return [];
+  }
+  const out = [];
+  const seen = new Set();
+  for (const entry of raw.slice(0, MAX_VOD_PARSES)) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const url = str(entry.url, '', `${label}.url`, 1000);
+    if (!/^https?:\/\//i.test(url) || seen.has(url)) continue;
+    seen.add(url);
+    out.push({
+      name: str(entry.name, '', `${label}.name`, 64) || url,
+      type: lenientInt(entry.type, 1, 0, 1),
+      url,
+    });
+  }
+  if (raw.length > MAX_VOD_PARSES) {
+    warnings.push(`${label}: 超过 ${MAX_VOD_PARSES} 个上限，已截断`);
+  }
+  return out;
+}
+
+/**
  * 把设备 vod 节的 id 引用展开成终端可以直接用的源与站点列表。
  *
  * 和 IPTV 是同一套做法：库改了设备不用改，GET 的时候按当前库实时展开。
@@ -1198,6 +1232,19 @@ export function expandVodSites(sections, library = null) {
     out.vod.sites = inlineSites;
     out.vod.defaultSiteId = pickVodDefaultSiteId(vod.defaultSiteId, inlineSites, libDefault);
     return out;
+  }
+  // 解析接口不属于任何单个源：一份配置里的多个网盘族共用同一组 jx。
+  // 库里的优先，设备内联的补漏；按 url 去重，省得重复请求同一接口。
+  {
+    const libParses = (library && library.vod && Array.isArray(library.vod.parses))
+      ? library.vod.parses : [];
+    const inlineParses = Array.isArray(vod.parses) ? vod.parses : [];
+    const seenParseUrls = new Set();
+    out.vod.parses = [...libParses, ...inlineParses].filter((item) => {
+      if (!item || !item.url || seenParseUrls.has(item.url)) return false;
+      seenParseUrls.add(item.url);
+      return true;
+    });
   }
 
   const libSources = (library && library.vod && Array.isArray(library.vod.sources))
@@ -1310,7 +1357,7 @@ export function emptyLibrary() {
     iptv: { sources: [], packages: [], epgUrl: '' },
     // defaultSiteId：库级默认站点。设备/套餐没单独指定时用它，
     // 打开影音自动选中的就是这个站点。
-    vod: { sources: [], sites: [], defaultSiteId: '' },
+    vod: { sources: [], sites: [], parses: [], defaultSiteId: '' },
     // 在线更新版本：与 IPTV 源、TVBox 源并列的第三类资源。
     // 套餐里选定一条后展开写入设备文档的 sections.update（版本号 + 按架构直链），
     // 终端据此判定「有新版本」并直接从该地址下载。
@@ -1469,7 +1516,7 @@ function normalizeLibraryIptv(part, warnings) {
 
 function normalizeLibraryVod(part, warnings) {
   const raw = libraryObject(part, 'library.vod');
-  const out = { sources: [], sites: [], defaultSiteId: '' };
+  const out = { sources: [], sites: [], parses: [], defaultSiteId: '' };
 
   if (raw.sources !== undefined && raw.sources !== null) {
     if (!Array.isArray(raw.sources)) throw new ConfigError('library.vod.sources 必须是数组');
@@ -1590,6 +1637,7 @@ function normalizeLibraryVod(part, warnings) {
       warnings.push(`library.vod.defaultSiteId: 站点 ${wantedDefault} 不在站点列表里，已忽略`);
     }
   }
+  out.parses = vodParses(raw.parses, warnings, 'library.vod.parses');
   return out;
 }
 

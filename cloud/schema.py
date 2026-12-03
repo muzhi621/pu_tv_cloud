@@ -179,6 +179,7 @@ MAX_LIBRARY_SOURCES = 30
 MAX_VOD_SOURCES = 20
 MAX_VOD_SITES = 500
 MAX_VOD_SITES_PER_SOURCE = 200
+MAX_VOD_PARSES = 20
 MAX_LIBRARY_BYTES = MAX_DOCUMENT_BYTES
 MAX_LIBRARY_REVISION = 1_000_000_000
 # 在线更新版本：每条最多两个 APK，30 条也远低于 Blob 1 GB 额度。
@@ -213,6 +214,8 @@ DEFAULT_VOD: dict = {
     # 展开产物 / 锁定快照载体，与 contract.js 的 DEFAULT_VOD 对齐。
     "sources": [],
     "sites": [],
+    # TVBox 配置的 jx 解析接口（网盘/盘搜类源必需）。
+    "parses": [],
     "lockLibrary": False,
     "libraryRevision": 0,
 }
@@ -1044,7 +1047,34 @@ def normalize_vod(part: dict, warnings: list[str]) -> dict:
     # FC 版没有全局资源库，这两个字段是 TVBox 配置唯一的落地处。
     base["sources"] = _inline_vod_sources(part.get("sources"), warnings)
     base["sites"] = _inline_vod_sites(part.get("sites"), warnings)
+    base["parses"] = _vod_parses(part.get("parses"), warnings, "vod.parses")
     return base
+
+
+def _vod_parses(raw: Any, warnings: list[str], label: str) -> list[dict]:
+    """jx 解析接口白名单：只留 http(s) url，按地址去重。与 contract.js 对齐。"""
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        warnings.append("%s: 必须是数组，已忽略" % label)
+        return []
+    out: list[dict] = []
+    seen: set[str] = set()
+    for entry in raw[:MAX_VOD_PARSES]:
+        if not isinstance(entry, dict):
+            continue
+        url = _str(entry.get("url"), "", "%s.url" % label, 1000)
+        if not re.match(r"^https?://", url, re.I) or url in seen:
+            continue
+        seen.add(url)
+        out.append({
+            "name": _str(entry.get("name"), "", "%s.name" % label, 64) or url,
+            "type": _lenient_int(entry.get("type"), 1, 0, 1),
+            "url": url,
+        })
+    if len(raw) > MAX_VOD_PARSES:
+        warnings.append("%s: 超过 %d 个上限，已截断" % (label, MAX_VOD_PARSES))
+    return out
 
 
 def _inline_vod_sources(raw: Any, warnings: list[str]) -> list[dict]:
@@ -1376,7 +1406,7 @@ def _normalize_library_iptv(part: Any, warnings: list[str]) -> dict:
 
 def _normalize_library_vod(part: Any, warnings: list[str]) -> dict:
     raw = _library_object(part, "library.vod")
-    out: dict = {"sources": [], "sites": [], "defaultSiteId": ""}
+    out: dict = {"sources": [], "sites": [], "parses": [], "defaultSiteId": ""}
 
     raw_sources = raw.get("sources")
     if raw_sources is not None:
@@ -1474,6 +1504,7 @@ def _normalize_library_vod(part: Any, warnings: list[str]) -> dict:
         else:
             warnings.append("library.vod.defaultSiteId: 站点 %s 不在站点列表里，已忽略"
                             % wanted_default)
+    out["parses"] = _vod_parses(raw.get("parses"), warnings, "library.vod.parses")
     return out
 
 
@@ -1586,7 +1617,7 @@ def empty_library() -> dict:
         "revision": 0,
         "updatedAt": "",
         "iptv": {"sources": [], "packages": [], "epgUrl": ""},
-        "vod": {"sources": [], "sites": [], "defaultSiteId": ""},
+        "vod": {"sources": [], "sites": [], "parses": [], "defaultSiteId": ""},
         # 在线更新版本：与 IPTV 源、TVBox 源并列的第三类资源。
         # 套餐里选定一条后展开写入设备文档的 sections.update（版本号 + 按架构直链），
         # 终端据此判定「有新版本」并直接从该地址下载。

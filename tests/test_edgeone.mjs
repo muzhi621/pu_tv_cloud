@@ -1669,7 +1669,7 @@ test('资源库文档模型：id 规则、上限与协议校验', async (t) => {
     const [sections] = normalizeSections({});
     assert.deepEqual(sections.vod, {
       managed: false, sourceIds: [], siteIds: [], defaultSiteId: '',
-      sources: [], sites: [], lockLibrary: false, libraryRevision: 0,
+      sources: [], sites: [], parses: [], lockLibrary: false, libraryRevision: 0,
     });
 
     const sourceIds = Array.from({ length: 21 }, (_, i) => `vs_${String(i).padStart(8, '0')}`);
@@ -1794,7 +1794,7 @@ test('资源库 API 与设备引用：写入、409、懒触发生效与锁定隔
     const data = await json(res);
     assert.equal(data.revision, 0);
     assert.deepEqual(data.iptv, { sources: [], packages: [], epgUrl: '' });
-    assert.deepEqual(data.vod, { sources: [], sites: [], defaultSiteId: '' });
+    assert.deepEqual(data.vod, { sources: [], sites: [], parses: [], defaultSiteId: '' });
 
     const denied = await libraryGet(ctx('GET', '/api/library', {
       env: { CONFIG_READ_TOKEN: 'read-secret' },
@@ -2024,7 +2024,7 @@ test('资源库 API 与设备引用：写入、409、懒触发生效与锁定隔
     assert.equal(doc.revision, 5);
     assert.deepEqual(doc.sections.vod, {
       managed: false, sourceIds: [], siteIds: [], defaultSiteId: '',
-      sources: [], sites: [], lockLibrary: false, libraryRevision: 0,
+      sources: [], sites: [], parses: [], lockLibrary: false, libraryRevision: 0,
     });
     assert.deepEqual(doc.sections.iptv.packageIds, []);
   });
@@ -3397,4 +3397,33 @@ test('IPTV 套餐分组：两级结构的校验、展开与容错', async (t) =>
     assert.deepEqual(expanded.iptv.channels.map((c) => c.name), ['CNN']);
     assert.deepEqual(expanded.iptv.groups, ['国际']);
   });
+});
+
+test('TVBox jx 解析接口随库下发，非法地址与重复项被剔除', () => {
+  const [library] = normalizeLibrary({
+    vod: {
+      sources: [{ url: 'https://a.example.com/config.json' }],
+      sites: [{ sourceId: 'vs_aaaaaaaa', key: 'a1', api: 'csp_A1' }],
+      parses: [
+        { name: '王', type: 1, url: 'http://122.228.84.103:7777/api/?key=k&url=' },
+        { name: '重复', type: 0, url: 'http://122.228.84.103:7777/api/?key=k&url=' },
+        { name: '注入', type: 1, url: 'javascript:alert(1)' },
+      ],
+    },
+  });
+  assert.equal(library.vod.parses.length, 1);
+  assert.equal(library.vod.parses[0].name, '王');
+  assert.equal(library.vod.parses[0].type, 1);
+
+  const sourceId = library.vod.sources[0].id;
+  const [sections] = normalizeSections({
+    vod: {
+      managed: true,
+      sourceIds: [sourceId],
+      parses: [{ name: '设备自带', type: 0, url: 'https://jx.example.com/?url=' }],
+    },
+  });
+  const out = expandVodSites(sections, library);
+  assert.deepEqual(out.vod.parses.map((item) => item.name), ['王', '设备自带'],
+    '库里的接口优先、设备内联的补漏，按 url 去重');
 });
