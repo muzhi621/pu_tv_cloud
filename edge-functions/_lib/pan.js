@@ -211,6 +211,8 @@ async function normalizeAccount(env, raw, warnings, index, taken) {
     status,
     statusMessage: text(raw.statusMessage, '', `pan.accounts[${index}].statusMessage`, 200),
     verifiedAt: text(raw.verifiedAt, '', `pan.accounts[${index}].verifiedAt`, 40),
+    // 失效通知去重：同一账号只在「有效 → 失效」翻转时推一次，避免每轮自动校验都轰炸。
+    notifiedAt: text(raw.notifiedAt, '', `pan.accounts[${index}].notifiedAt`, 40),
     createdAt: text(raw.createdAt, '', `pan.accounts[${index}].createdAt`, 40) || nowIso(),
     updatedAt: text(raw.updatedAt, '', `pan.accounts[${index}].updatedAt`, 40) || nowIso(),
   };

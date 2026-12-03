@@ -34,6 +34,9 @@ import {
 import {
   onRequestGet as panGet, onRequestPost as panPost,
 } from '../edge-functions/api/pan/index.js';
+import {
+  onRequestGet as notifyGet, onRequestPost as notifyPost,
+} from '../edge-functions/api/notify/index.js';
 import { PAN_PROVIDERS } from '../edge-functions/_lib/pan_providers.js';
 import { handle, optionsHandler, readJsonBody } from '../edge-functions/_lib/http.js';
 import { listDevices as storageListDevices } from '../edge-functions/_lib/storage.js';
@@ -3797,5 +3800,179 @@ test('网盘账号库：加密存储、脱敏、引用展开与下发链路', as
       },
     });
     assert.equal(bad.status, 400, '路径穿越必须被拒');
+  });
+});
+
+test('通知渠道库：加密保存、脱敏、试发与失效通知', async (t) => {
+  const savedKv = globalThis.PURETV_KV;
+  const fresh = new MemoryKV();
+  globalThis.PURETV_KV = fresh;
+  t.after(() => { globalThis.PURETV_KV = savedKv; });
+
+  const env = { CONFIG_READ_TOKEN: 'read-token', CONFIG_WRITE_TOKEN: 'write-token' };
+  const list = () => notifyGet(ctx('GET', '/api/notify', {
+    env, headers: { Authorization: 'Bearer read-token' },
+  }));
+  const post = (body) => notifyPost(ctx('POST', '/api/notify', {
+    env,
+    headers: { Authorization: 'Bearer write-token', 'Content-Type': 'application/json' },
+    body,
+  }));
+
+  await t.test('空库返回完整结构与渠道清单，明文视图要写令牌', async () => {
+    const data = await json(await list());
+    assert.equal(data.revision, 0);
+    assert.deepEqual(data.channels, []);
+    assert.ok(data.channelMetas.some((m) => m.id === 'pushplus'));
+    assert.ok(data.channelMetas.some((m) => m.id === 'serverchan'));
+    assert.ok(data.channelMetas.some((m) => m.id === 'wecom'));
+    assert.ok(data.channelMetas.some((m) => m.id === 'email'));
+    assert.ok(data.channelMetas.some((m) => m.id === 'webhook'));
+
+    const readReveal = await notifyGet(ctx('GET', '/api/notify?reveal=1', {
+      env, headers: { Authorization: 'Bearer read-token' },
+    }));
+    assert.equal(readReveal.status, 401, '读令牌不能看明文渠道');
+  });
+
+  let channelId = '';
+  await t.test('保存渠道：token 加密落盘、列表脱敏、写令牌可取明文', async () => {
+    const res = await post({
+      action: 'save',
+      channel: { type: 'pushplus', name: '家里微信', enabled: true, config: { token: 'SECRET_TOKEN_123' } },
+    });
+    assert.equal(res.status, 200);
+    const data = await json(res);
+    channelId = data.channel.id;
+    assert.match(channelId, /^nt_[0-9a-f]{8}$/);
+
+    const raw = JSON.parse(fresh.map.get('notify_current'));
+    assert.match(JSON.stringify(raw), /v1:/, '敏感字段必须加密落盘');
+    assert.doesNotMatch(JSON.stringify(raw), /SECRET_TOKEN_123/, 'KV 里不能有明文 token');
+
+    const listed = await json(await list());
+    assert.equal(listed.channels[0].config.token, '', '列表不能下发 token');
+    assert.equal(listed.channels[0].masked, true);
+
+    const revealed = await json(await notifyGet(ctx('GET', '/api/notify?reveal=1', {
+      env, headers: { Authorization: 'Bearer write-token' },
+    })));
+    assert.equal(revealed.channels[0].config.token, 'SECRET_TOKEN_123');
+  });
+
+  await t.test('试发走对应渠道 API，测试结果写回', async () => {
+    const savedFetch = globalThis.fetch;
+    const seen = [];
+    globalThis.fetch = async (url, init) => {
+      seen.push({ url: String(url), body: JSON.parse(init.body) });
+      return new Response(JSON.stringify({ code: 200, msg: 'ok' }), {
+        status: 200, headers: { 'content-type': 'application/json' },
+      });
+    };
+    try {
+      const data = await json(await post({ action: 'test', id: channelId }));
+      assert.equal(data.ok, true);
+      assert.ok(seen.some((item) => item.url.includes('pushplus.plus/send')));
+      assert.equal(seen[0].body.token, 'SECRET_TOKEN_123');
+      assert.match(seen[0].body.title, /SUTV/);
+      const listed = await json(await list());
+      assert.equal(listed.channels[0].lastTestOk, true);
+      assert.ok(listed.channels[0].lastTestAt);
+    } finally {
+      globalThis.fetch = savedFetch;
+    }
+  });
+
+  await t.test('settings 更新自动测试与订阅渠道', async () => {
+    const data = await json(await post({
+      action: 'settings',
+      settings: {
+        autoCheck: false, intervalMinutes: 720, notifyOnInvalid: true, channelIds: [channelId],
+      },
+    }));
+    assert.equal(data.settings.autoCheck, false);
+    assert.equal(data.settings.intervalMinutes, 720);
+    assert.deepEqual(data.settings.channelIds, [channelId]);
+    const listed = await json(await list());
+    assert.equal(listed.settings.autoCheck, false);
+  });
+
+  await t.test('Cookie 失效时推送通知，24 小时内不重复', async () => {
+    const savedFetch = globalThis.fetch;
+    let pushCount = 0;
+    globalThis.fetch = async (url, init) => {
+      const href = String(url);
+      if (href.includes('pushplus.plus/send')) {
+        pushCount += 1;
+        const body = JSON.parse(init.body);
+        assert.match(body.title, /失效/);
+        return new Response(JSON.stringify({ code: 200, msg: 'ok' }), {
+          status: 200, headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (href.includes('account/info')) {
+        return new Response(JSON.stringify({
+          success: false, code: 'AUTH_ERROR:50051', msg: 'Invalid service ticket', data: null,
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (href.includes('getTokenForQrcodeLogin')) {
+        return new Response(JSON.stringify({ status: 2000000, data: { members: { token: 'TKX' } } }), {
+          status: 200, headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (href.includes('getServiceTicketByQrcodeToken')) {
+        return new Response(JSON.stringify({
+          status: 2000000, data: { members: { service_ticket: 'TICKETX' } },
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+    };
+    try {
+      // 先把设置改回自动测试与推送开启。
+      await post({
+        action: 'settings',
+        settings: { autoCheck: true, notifyOnInvalid: true, channelIds: [channelId] },
+      });
+      // 建一个手工账号（先填一份可通过校验的 Cookie 由下一轮桩改成失效）。
+      const saved = await json(await panPost(ctx('POST', '/api/pan', {
+        env,
+        headers: { Authorization: 'Bearer write-token', 'Content-Type': 'application/json' },
+        body: {
+          action: 'save',
+          account: {
+            provider: 'quark', label: '失效测试账号',
+            prefsFile: 'NewWxovFw_preferences.xml',
+            entries: [{ key: 'wx_quark_cookie', value: '__pus=old' }],
+            status: 'ok',
+          },
+        },
+      })));
+      const accountId = saved.account.id;
+      const panPostWrite = (body) => panPost(ctx('POST', '/api/pan', {
+        env,
+        headers: { Authorization: 'Bearer write-token', 'Content-Type': 'application/json' },
+        body,
+      }));
+
+      const all = await json(await panPostWrite({ action: 'check-all' }));
+      assert.ok(all.total >= 1);
+      assert.equal(all.invalid, 1, '唯一的夸克账号应判失效');
+      assert.equal(pushCount, 1, '失效只推一次');
+
+      // 再测一轮：状态已是 invalid，不应重复推送。
+      await panPostWrite({ action: 'check-all' });
+      assert.equal(pushCount, 1, '24 小时内同一账号不重复推送');
+
+      await panPostWrite({ action: 'delete', id: accountId });
+    } finally {
+      globalThis.fetch = savedFetch;
+    }
+  });
+
+  await t.test('删除渠道后不再被订阅', async () => {
+    await post({ action: 'delete', id: channelId });
+    const listed = await json(await list());
+    assert.deepEqual(listed.channels, []);
+    assert.deepEqual(listed.settings.channelIds, []);
   });
 });

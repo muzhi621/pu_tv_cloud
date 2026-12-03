@@ -59,7 +59,9 @@ EdgeOne 版还接受**编辑器会话令牌**（`POST /api/auth/login` 返回，
 | GET | `/api/update/apk` | **无需鉴权** | **仅 EdgeOne** | 按 key 流式下载安装包（终端装包用） |
 | POST | `/api/auth/login` | **无需鉴权** | **仅 EdgeOne** | 编辑器管理员登录：`{username, password}` → `{token, user, expiresAt, base}`（会话令牌） |
 | GET | `/api/pan` | read | **仅 EdgeOne** | 网盘账号库（默认脱敏：只回键名与长度）；`?reveal=1` 才回明文；附网盘清单与加密方式 |
-| POST | `/api/pan` | write | **仅 EdgeOne** | 网盘账号增删改 + 云端扫码登录（`save` / `rename` / `delete` / `reveal` / `check` / `login-start` / `login-poll` / `cancel`） |
+| POST | `/api/pan` | write | **仅 EdgeOne** | 网盘账号增删改 + 云端扫码登录（`save` / `rename` / `delete` / `reveal` / `check` / `check-all` / `login-start` / `login-poll` / `cancel`） |
+| GET | `/api/notify` | read | **仅 EdgeOne** | 通知渠道库（脱敏）；`?reveal=1` 返回明文（需 write） |
+| POST | `/api/notify` | write | **仅 EdgeOne** | 通知渠道增删改、试发、自动测试设置（`save` / `delete` / `test` / `reveal` / `settings`） |
 | GET | `/api/auth/status` | **无需鉴权** | **仅 EdgeOne** | 登录页探测服务端有没有配置账号（`{initialized, source}`） |
 | GET | `/api/auth/session` | 会话 | **仅 EdgeOne** | 校验已保存的会话是否仍有效（刷新页面免重新登录） |
 | POST | `/api/auth/password` | 会话或 write | **仅 EdgeOne** | 修改管理员密码（需当前密码）；改完全部会话失效 |
@@ -780,6 +782,45 @@ GitHub，终端只请求自己的域名（和拉配置同一个域名，一定�
   **账号库赢**（否则设备文档里的旧 Cookie 会一直盖住新值）。
 - `prefsFile` / `entries` 是兼容字段，回填**第一个** target：v3.0.67 及更早的客户端
   只认这两个字段，因此新老终端能共用同一份配置（老终端只拿到第一个网盘）。
+
+## GET / POST /api/notify（仅 EdgeOne）
+
+失效通知渠道库。网盘 Cookie 是**静默失效**的：过期后终端同步拿到空凭证，用户只会看到
+网盘片源打不开，完全不知道原因。这里配置的渠道在 Cookie 从「有效」翻到「失效」时收到推送。
+
+存储键 `notify_current`（独立于 `pan_current`），敏感字段（token / webhook / API Key）
+与 Cookie 共用 AES-256-GCM 加密（`PAN_CRYPTO_KEY`），列表只回空串 + `masked:true`。
+
+### 渠道类型
+
+| `type` | 名称 | 必填字段 | 说明 |
+|---|---|---|---|
+| `pushplus` | PushPlus | `token` | 微信推送，pushplus.plus 扫码登录取 token |
+| `serverchan` | Server酱³ | `sendKey` | `SCT` 开头的 SendKey |
+| `wecom` | 企业微信机器人 | `webhook` | `qyapi.weixin.qq.com/cgi-bin/webhook/send?key=…`，消息同步到微信 |
+| `email` | 邮件 | `apiKey` / `from` / `to` | Resend HTTP API；边缘函数没有 TCP socket，不能直连 SMTP |
+| `webhook` | 自定义 Webhook | `url` / `method` / `body` | 钉钉、飞书等；支持 `{{title}}` / `{{content}}` 占位符，仅 HTTPS |
+
+### POST action
+
+| action | 请求体 | 说明 |
+|---|---|---|
+| `save` | `{channel:{id?,type,name,enabled,config}}` | 带 id 覆盖，不带则新建；最多 12 个 |
+| `delete` | `{id}` | 同时从订阅列表移除 |
+| `test` | `{id}` 或 `{channel:{…}}` | 试发一条；后者可保存前测试；结果写回 `lastTestOk` |
+| `reveal` | `{id}` | 取明文（请求体方式，需 write） |
+| `settings` | `{settings:{autoCheck,intervalMinutes,notifyOnInvalid,channelIds}}` | 自动测试与订阅 |
+
+`GET /api/notify?reveal=1` 等价于取全部渠道明文，同样需要 write 令牌——读令牌会随终端下发，
+不能让它看到通知密钥。
+
+### 自动测试与失效通知
+
+`settings.autoCheck` 打开时，编辑器进入「网盘配置」页会调用 `POST /api/pan {action:'check-all'}`
+逐账号校验（本地 localStorage 按 `intervalMinutes` 节流，默认 60 分钟）；边缘函数没有 cron。
+只有状态从「有效/未测试」翻到「失效」才推通知，且同一账号 24 小时内不重复（`notifiedAt`）；
+恢复有效后清除标记，下次再失效仍会提醒。`check-all` 返回
+`{total,invalid,checkedAt,results:[{id,label,ok,unsupported,message,notifications}]}`。
 
 ## 编辑器账号与会话（仅 EdgeOne）
 

@@ -61,6 +61,8 @@ const state = {
   panCrypto: '',          // aes-256-gcm | base64：让用户知道凭据是不是加密存的
   panReveal: {},          // id → entries[]：点了「显示」才有的明文
   panChecking: '',        // 正在校验的账号 id
+  panAutoBusy: false,     // 自动校验正在进行，避免多页签/重复触发并发
+  panAutoResult: null,    // 最近一次批量校验汇总：{checkedAt,total,invalid}
   panForm: {              // 手工添加表单（重绘不丢打字内容）
     provider: 'quark',
     label: '',
@@ -74,6 +76,17 @@ const state = {
   panLoginTimer: 0,       // 轮询定时器句柄
   panLoginBusy: false,    // 换票要连打好几个请求，防并发重入
   panManualOpen: false,   // 「手工填写 Cookie」表单是否展开
+  // ---- 通知渠道库（与设备无关，GET/POST /api/notify） ----
+  notify: null,           // 通知配置文档；null = 尚未加载
+  notifyState: 'idle',    // idle | loading | ready | unsupported | error
+  notifyError: '',
+  notifyReveal: {},       // id → 明文渠道（点「显示」才有）
+  notifyForm: {           // 添加/编辑表单，重绘不丢打字内容
+    id: '', type: 'pushplus', name: '', enabled: true, config: {},
+  },
+  notifyOpen: false,      // 添加/编辑表单是否展开
+  notifyTesting: '',      // 正在试发的渠道 id
+  notifySaving: false,
   doc: null,
   original: null,
   catalog: null,
@@ -4031,12 +4044,23 @@ function qrDataUrl(text) {
 }
 
 function panStatusBadge(account) {
-  if (account.status === 'ok') return '<span class="badge">已验证</span>';
+  if (account.status === 'ok') return '<span class="badge">有效</span>';
   if (account.status === 'invalid') {
     return '<span class="badge off" title="' + esc(account.statusMessage || '')
       + '">已失效</span>';
   }
-  return '<span class="badge warn" title="还没有用网盘接口校验过">未校验</span>';
+  return '<span class="badge warn" title="还没有用网盘接口校验过">未测试</span>';
+}
+
+/** 校验结论放在状态列：结果 + 网盘给的原因 + 最近一次通过的时间。 */
+function panStatusDetail(account) {
+  let text = '';
+  if (account.status === 'ok') text = '测试通过';
+  else if (account.status === 'invalid') text = account.statusMessage || 'Cookie 已失效';
+  if (account.verifiedAt) text += (text ? ' · ' : '') + '通过于 ' + formatWhen(account.verifiedAt);
+  if (!text) text = '尚未测试';
+  const cls = account.status === 'ok' ? '' : (account.status === 'invalid' ? ' err' : '');
+  return '<span class="pan-check' + cls + '" title="' + esc(text) + '">' + esc(text) + '</span>';
 }
 
 function panLoginState(login) {
@@ -4247,6 +4271,29 @@ function applyProviderDefaults(provider) {
   state.panForm.keys = meta ? arr(meta.keys).join(',') : '';
 }
 
+/** 自动校验状态条：显示开关、上次结果与「去通知设置」入口。 */
+function panAutoBarHtml() {
+  const notify = state.notify;
+  const settings = (notify && notify.settings) || {};
+  const enabled = settings.autoCheck !== false;
+  const minutes = Number(settings.intervalMinutes) || 60;
+  const last = state.panAutoResult;
+  let summary = '';
+  if (last) {
+    summary = '上次自动测试：' + esc(formatWhen(last.checkedAt))
+      + ' · ' + esc(last.total) + ' 个账号';
+    if (last.invalid) summary += ' · <b class="err">' + esc(last.invalid) + ' 个已失效</b>';
+  }
+  return '<div class="pan-auto-bar">'
+    + '<span class="badge' + (enabled ? '' : ' warn') + '">'
+    + (enabled ? '自动测试：开' : '自动测试：关') + '</span>'
+    + '<span class="meta">每 ' + esc(minutes) + ' 分钟检查一次；失效推通知'
+    + (settings.notifyOnInvalid === false ? '（已关闭）' : '') + '</span>'
+    + (summary ? '<span class="meta">' + summary + '</span>' : '')
+    + '<button class="tiny" data-pan="goto-notify">通知设置</button>'
+    + '</div>';
+}
+
 function renderPanLibrary() {
   if (state.panState === 'unsupported') {
     return '<h2>网盘配置</h2>' + libraryUnsupportedHtml();
@@ -4273,13 +4320,10 @@ function renderPanLibrary() {
       + '" value="' + esc(account.label || '') + '">'
       + (account.nickname ? '<br><span class="meta">账号：' + esc(account.nickname) + '</span>' : '')
       + '</td>'
-      + '<td>' + esc(providerName(account.provider))
-      + (account.statusMessage ? '<br><span class="meta" title="' + esc(account.statusMessage)
-        + '">' + esc(account.statusMessage.slice(0, 40)) + '</span>' : '') + '</td>'
+      + '<td>' + esc(providerName(account.provider)) + '</td>'
       + '<td><code>' + esc(account.prefsFile) + '</code><br><span class="meta">'
       + esc(keys.join(' / ')) + '</span></td>'
-      + '<td>' + panStatusBadge(account) + '<br><span class="meta">'
-      + esc(formatWhen(account.updatedAt)) + '</span></td>'
+      + '<td>' + panStatusBadge(account) + '<br>' + panStatusDetail(account) + '</td>'
       + '<td class="pan-actions">'
       + '<button class="tiny" data-pan="check" data-id="' + esc(account.id) + '">'
       + (state.panChecking === account.id ? '测试中…' : '测试有效性') + '</button>'
@@ -4309,8 +4353,12 @@ function renderPanLibrary() {
     + '终端下次同步即生效（约 3 分钟，或在影音页点「重新获取配置」立即拉取）。</p>'
     + '<div class="toolbar">'
     + '<button class="ghost" data-pan="refresh">刷新账号库</button>'
+    + '<button class="ghost" data-pan="check-all"'
+    + (state.panAutoBusy ? ' disabled' : '')
+    + '>' + (state.panAutoBusy ? '校验中…' : '立即测试全部') + '</button>'
     + '<span class="meta">上限 ' + esc((state.pan && state.pan.maxAccounts) || 20) + ' 个</span>'
     + '</div>'
+    + panAutoBarHtml()
 
     + '<h3>添加网盘</h3>'
     + '<div class="toolbar">'
@@ -4664,6 +4712,366 @@ async function revealPanAccount(id) {
   }
 }
 
+/* ---------------- 通知渠道库 ---------------- */
+
+async function loadNotify(force) {
+  if (!state.base) return;
+  if (state.notifyState === 'loading' && !force) return;
+  state.notifyState = 'loading';
+  try {
+    const data = await request('/api/notify');
+    state.notify = data;
+    state.notifyState = 'ready';
+    state.notifyError = '';
+    const known = new Set(arr(data.channels).map((c) => c.id));
+    Object.keys(state.notifyReveal).forEach((id) => { if (!known.has(id)) delete state.notifyReveal[id]; });
+    if (state.notifyForm.id && !known.has(state.notifyForm.id)) {
+      state.notifyForm = { id: '', type: 'pushplus', name: '', enabled: true, config: {} };
+      state.notifyOpen = false;
+    }
+  } catch (error) {
+    state.notify = null;
+    state.notifyError = error.message + (error.status === 401 ? '（请检查登录状态）' : '');
+    state.notifyState = error.status === 404 || error.status === 405 ? 'unsupported' : 'error';
+  }
+}
+
+function channelMeta(type) {
+  return arr(state.notify && state.notify.channelMetas).find((item) => item.id === type) || null;
+}
+
+function notifyStatusBadge(channel) {
+  if (!channel.enabled) return '<span class="badge warn">未启用</span>';
+  if (channel.lastTestAt) {
+    return channel.lastTestOk
+      ? '<span class="badge">测试通过</span>'
+      : '<span class="badge off" title="' + esc(channel.lastTestMessage || '') + '">测试失败</span>';
+  }
+  return '<span class="badge">已启用</span>';
+}
+
+/** 通知渠道表单：字段由服务端下发的 channelMetas 决定，新增渠道不用改前端。 */
+function notifyFormHtml(form) {
+  const metas = arr(state.notify && state.notify.channelMetas);
+  const options = metas.map((item) =>
+    '<option value="' + esc(item.id) + '"' + (form.type === item.id ? ' selected' : '') + '>'
+    + esc(item.name) + '</option>').join('');
+  const meta = channelMeta(form.type);
+  const fields = arr(meta && meta.fields).map((field) => {
+    const value = form.config[field.key] || '';
+    const attrs = 'data-notify-field="' + esc(field.key) + '"'
+      + ' placeholder="' + esc(field.placeholder || '') + '"';
+    return '<label class="df-field"><span>' + esc(field.label)
+      + (field.secret ? '（加密保存）' : '') + '</span>'
+      + (field.key === 'body'
+        ? '<textarea rows="3" style="font-family:monospace"' + attrs + '>' + esc(value) + '</textarea>'
+        : '<input type="' + (field.secret ? 'password' : 'text') + '"' + attrs
+          + ' value="' + esc(value) + '">')
+      + '</label>';
+  }).join('');
+  return '<div class="pan-manual notify-form">'
+    + '<label class="df-field"><span>渠道类型</span>'
+    + '<select data-notify-input="type"' + (form.id ? ' disabled' : '') + '>' + options + '</select></label>'
+    + '<label class="df-field"><span>备注名</span>'
+    + '<input type="text" data-notify-input="name" value="' + esc(form.name)
+    + '" placeholder="如「家里微信」「邮箱」"></label>'
+    + fields
+    + '<label class="df-field checkbox"><input type="checkbox" data-notify-input="enabled"'
+    + (form.enabled ? ' checked' : '') + '><span>启用这个渠道</span></label>'
+    + (meta && meta.help ? '<p class="hint">' + esc(meta.help) + '</p>' : '')
+    + '<div class="toolbar">'
+    + (form.id ? '<button class="ghost" data-notify="cancel">取消编辑</button>' : '')
+    + '<button class="primary" data-notify="save">'
+    + (state.notifySaving ? '保存中…' : (form.id ? '保存修改' : '添加渠道')) + '</button>'
+    + (form.id ? '<button class="ghost" data-notify="test-form">试发一条</button>'
+      : '<button class="ghost" data-notify="test-form">试发一条</button>')
+    + '</div></div>';
+}
+
+function renderNotify() {
+  const notify = state.notify;
+  if (state.notifyState === 'error' || state.notifyState === 'unsupported') {
+    $('panel').innerHTML = '<h2>通知设置</h2><p class="err">'
+      + esc(state.notifyError || '通知接口不可用') + '</p>'
+      + '<div class="toolbar"><button class="ghost" data-notify="reload">重试</button></div>';
+    return;
+  }
+  if (!notify || state.notifyState === 'loading') {
+    $('panel').innerHTML = '<h2>通知设置</h2><p class="muted">正在加载通知渠道…</p>';
+    return;
+  }
+  const settings = notify.settings || {};
+  const channels = arr(notify.channels);
+  const picked = new Set(arr(settings.channelIds));
+  const rows = channels.map((channel) => {
+    const reveal = state.notifyReveal[channel.id];
+    const meta = channelMeta(channel.type);
+    const detail = reveal
+      ? '<tr class="lib-expand-row"><td colspan="5"><div class="pan-reveal">'
+        + '<textarea rows="3" readonly style="width:100%;font-family:monospace">'
+        + esc(arr(meta && meta.fields).filter((f) => f.secret)
+          .map((f) => f.key + '=' + (reveal.config[f.key] || '')).join('\n'))
+        + '</textarea></div></td></tr>'
+      : '';
+    return '<tr>'
+      + '<td>' + esc(channel.name)
+      + (reveal ? '' : '<br><span class="meta">敏感字段已加密</span>') + '</td>'
+      + '<td>' + esc((meta && meta.name) || channel.type) + '</td>'
+      + '<td>' + notifyStatusBadge(channel)
+      + (channel.lastTestAt ? '<br><span class="meta">' + esc(formatWhen(channel.lastTestAt))
+        + (channel.lastTestMessage ? ' · ' + esc(channel.lastTestMessage.slice(0, 30)) : '') + '</span>' : '')
+      + '</td>'
+      + '<td><label class="df-field checkbox"><input type="checkbox" data-notify-pick="'
+      + esc(channel.id) + '"' + (picked.has(channel.id) ? ' checked' : '') + '>'
+      + '<span>失效时通知</span></label></td>'
+      + '<td class="pan-actions">'
+      + '<button class="tiny" data-notify="test" data-id="' + esc(channel.id) + '">'
+      + (state.notifyTesting === channel.id ? '发送中…' : '测试') + '</button>'
+      + '<button class="tiny" data-notify="edit" data-id="' + esc(channel.id) + '">编辑</button>'
+      + '<button class="tiny" data-notify="' + (reveal ? 'hide' : 'reveal') + '" data-id="'
+      + esc(channel.id) + '">' + (reveal ? '隐藏' : '显示') + '</button>'
+      + '<button class="tiny danger" data-notify="delete" data-id="' + esc(channel.id)
+      + '">删除</button>'
+      + '</td></tr>' + detail;
+  }).join('');
+
+  $('panel').innerHTML = '<h2>通知设置</h2>'
+    + '<p class="hint">网盘 Cookie 会静默失效——电视上打不开片源，却没人知道原因。'
+    + '这里配置好渠道并勾选「失效时通知」，编辑器自动测试发现失效时就会推送提醒。'
+    + '敏感字段（token / webhook / API Key）加密保存，页面默认看不到明文。</p>'
+
+    + '<h3>自动测试</h3>'
+    + '<div class="notify-settings">'
+    + '<label class="df-field checkbox"><input type="checkbox" data-notify-setting="autoCheck"'
+    + (settings.autoCheck !== false ? ' checked' : '') + '><span>打开「网盘配置」页时自动测试</span></label>'
+    + '<label class="df-field"><span>测试间隔（分钟）</span>'
+    + '<input type="number" min="15" max="1440" data-notify-setting="intervalMinutes"'
+    + ' value="' + esc(settings.intervalMinutes || 60) + '" style="width:110px"></label>'
+    + '<label class="df-field checkbox"><input type="checkbox" data-notify-setting="notifyOnInvalid"'
+    + (settings.notifyOnInvalid !== false ? ' checked' : '') + '><span>发现失效时推送通知</span></label>'
+    + '<span class="meta">边缘函数没有定时器，自动测试在打开网盘页时触发；同一账号失效 24 小时内只推一次。</span>'
+    + '</div>'
+
+    + '<h3>通知渠道（' + channels.length + ' / ' + esc(notify.maxChannels || 12) + '）</h3>'
+    + '<div class="toolbar">'
+    + '<button class="primary" data-notify="add">添加渠道</button>'
+    + '<button class="ghost" data-notify="reload">刷新</button>'
+    + '</div>'
+    + (state.notifyOpen ? notifyFormHtml(state.notifyForm) : '')
+    + (channels.length
+      ? '<table class="device-table lib-table"><thead><tr><th>名称</th><th>类型</th><th>状态</th>'
+        + '<th>订阅</th><th>操作</th></tr></thead><tbody>' + rows + '</tbody></table>'
+      : '<p class="muted">还没有渠道。点「添加渠道」，选 PushPlus / Server酱 / 企业微信 / 邮件 / 自定义 Webhook。</p>');
+}
+
+/** 通知表单输入：只改模型不重绘（逐字重绘会丢焦点）。 */
+function onNotifyFormInput(target) {
+  const form = state.notifyForm;
+  if (!form) return;
+  const field = target.dataset.notifyField;
+  if (field) {
+    form.config[field] = target.value;
+    return;
+  }
+  const input = target.dataset.notifyInput;
+  if (input === 'type') {
+    // 切类型时保留同名配置项（如 token），清掉旧类型专属字段。
+    const meta = channelMeta(target.value);
+    const kept = {};
+    arr(meta && meta.fields).forEach((f) => { if (form.config[f.key]) kept[f.key] = form.config[f.key]; });
+    form.type = target.value;
+    form.config = kept;
+    render();
+  } else if (input === 'name') form.name = target.value;
+  else if (input === 'enabled') form.enabled = target.checked;
+}
+
+/** 统一分发通知页按钮。 */
+async function onNotifyAction(button) {
+  const kind = button.dataset.notify;
+  const id = button.dataset.id || '';
+  if (kind === 'reload') { loadNotify(true).then(render); return; }
+  if (kind === 'add') {
+    state.notifyForm = { id: '', type: 'pushplus', name: '', enabled: true, config: {} };
+    state.notifyOpen = true;
+    render();
+    return;
+  }
+  if (kind === 'cancel') {
+    state.notifyForm = { id: '', type: 'pushplus', name: '', enabled: true, config: {} };
+    state.notifyOpen = false;
+    render();
+    return;
+  }
+  if (kind === 'edit') {
+    const channel = arr(state.notify && state.notify.channels).find((c) => c.id === id);
+    if (!channel) return;
+    state.notifyForm = {
+      id: channel.id, type: channel.type, name: channel.name, enabled: channel.enabled,
+      // 编辑时先用脱敏空值；用户可直接填新值覆盖，不填则保留原值。
+      config: Object.assign({}, channel.config),
+    };
+    state.notifyOpen = true;
+    render();
+    return;
+  }
+  if (kind === 'reveal' || kind === 'hide') { revealNotifyAccount(id); return; }
+  if (kind === 'delete') { deleteNotifyChannel(id); return; }
+  if (kind === 'test' || kind === 'test-form') { await testNotifyChannel(id); return; }
+  if (kind === 'save') { await saveNotifyChannel(); return; }
+}
+
+async function revealNotifyAccount(id) {
+  if (state.notifyReveal[id]) { delete state.notifyReveal[id]; render(); return; }
+  try {
+    const data = await request('/api/notify', {
+      method: 'POST', write: true,
+      body: JSON.stringify({ action: 'reveal', id }),
+    });
+    state.notifyReveal[id] = data.channel;
+    render();
+  } catch (error) {
+    message('显示失败：' + error.message + hintOf(error), 'err');
+  }
+}
+
+async function deleteNotifyChannel(id) {
+  const channel = arr(state.notify && state.notify.channels).find((c) => c.id === id);
+  if (!window.confirm('确定删除通知渠道「' + ((channel && channel.name) || id) + '」？')) return;
+  try {
+    await request('/api/notify', {
+      method: 'POST', write: true,
+      body: JSON.stringify({ action: 'delete', id }),
+    });
+    await loadNotify(true);
+    render();
+    message('通知渠道已删除。', 'ok');
+  } catch (error) {
+    message('删除失败：' + error.message + hintOf(error), 'err');
+  }
+}
+
+/** 试发：优先用表单里的临时配置（保存前也能测），否则用已保存渠道。 */
+async function testNotifyChannel(id) {
+  if (state.notifyTesting) return;
+  const form = state.notifyForm;
+  const useForm = state.notifyOpen && form && (id ? form.id === id : true);
+  const payload = useForm
+    ? { action: 'test', channel: { id: form.id, type: form.type, name: form.name, enabled: form.enabled, config: form.config } }
+    : { action: 'test', id };
+  state.notifyTesting = id || 'form';
+  render();
+  try {
+    const data = await request('/api/notify', {
+      method: 'POST', write: true, body: JSON.stringify(payload),
+    });
+    if (data.ok) toast('测试通知已发送');
+    else message('测试通知发送失败：' + (data.message || '未知错误'), 'err');
+    if (id) await loadNotify(true);
+  } catch (error) {
+    message('测试失败：' + error.message + hintOf(error), 'err');
+  } finally {
+    state.notifyTesting = '';
+    render();
+  }
+}
+
+async function saveNotifyChannel() {
+  const form = state.notifyForm;
+  if (state.notifySaving) return;
+  if (!form.name.trim()) { message('请填备注名。', 'err'); return; }
+  state.notifySaving = true;
+  render();
+  try {
+    await request('/api/notify', {
+      method: 'POST', write: true,
+      body: JSON.stringify({
+        action: 'save',
+        channel: { id: form.id, type: form.type, name: form.name, enabled: form.enabled, config: form.config },
+      }),
+    });
+    state.notifyForm = { id: '', type: 'pushplus', name: '', enabled: true, config: {} };
+    state.notifyOpen = false;
+    await loadNotify(true);
+    render();
+    message('通知渠道已保存。点「测试」确认能收到消息。', 'ok');
+  } catch (error) {
+    message('保存失败：' + error.message + hintOf(error), 'err');
+  } finally {
+    state.notifySaving = false;
+    render();
+  }
+}
+
+/** settings 控件变更即落库（低频操作，不必再点保存）。 */
+async function saveNotifySettings(target) {
+  const settings = Object.assign({}, (state.notify && state.notify.settings) || {});
+  const key = target.dataset.notifySetting;
+  if (key === 'autoCheck' || key === 'notifyOnInvalid') settings[key] = target.checked;
+  else if (key === 'intervalMinutes') {
+    const value = Math.max(15, Math.min(1440, Number(target.value) || 60));
+    settings.intervalMinutes = value;
+  }
+  try {
+    const data = await request('/api/notify', {
+      method: 'POST', write: true,
+      body: JSON.stringify({ action: 'settings', settings }),
+    });
+    if (state.notify) state.notify.settings = data.settings;
+    render();
+    toast('自动测试设置已保存');
+  } catch (error) {
+    message('设置保存失败：' + error.message + hintOf(error), 'err');
+  }
+}
+
+/** 批量校验。manual=true 时立即执行并给出结论；否则只在「距上次自动测试超过设定间隔」
+ * 时才跑，结果写 localStorage 做节流——边缘函数没有 cron，自动测试只能由编辑器
+ * 打开网盘页时触发，靠时间戳避免每次切页都把网盘接口打一遍。
+ */
+async function runPanCheckAll(manual) {
+  if (state.panAutoBusy) return;
+  const accounts = arr(state.pan && state.pan.accounts);
+  if (!accounts.length) return;
+  const settings = (state.notify && state.notify.settings) || {};
+  const minutes = Math.max(15, Number(settings.intervalMinutes) || 60);
+  const stampKey = 'purelive_pan_autocheck_at';
+  const last = Number(window.localStorage.getItem(stampKey) || 0);
+  if (!manual && Date.now() - last < minutes * 60 * 1000) return;
+  state.panAutoBusy = true;
+  render();
+  try {
+    const data = await request('/api/pan', {
+      method: 'POST',
+      write: true,
+      body: JSON.stringify({ action: 'check-all' }),
+    });
+    state.panAutoResult = {
+      checkedAt: data.checkedAt || new Date().toISOString(),
+      total: Number(data.total) || 0,
+      invalid: Number(data.invalid) || 0,
+    };
+    window.localStorage.setItem(stampKey, String(Date.now()));
+    await loadPan(true);
+    render();
+    if (manual) {
+      const bad = arr(data.results).filter((item) => !item.ok && !item.unsupported);
+      if (bad.length) {
+        message('测试完成：' + bad.length + ' 个账号已失效（' + bad.map((item) => item.label).join('、')
+          + '）。若已开启失效通知，对应渠道会收到提醒。', 'err');
+      } else {
+        message('测试完成：' + (data.total || 0) + ' 个账号全部有效'
+          + (arr(data.results).some((item) => item.unsupported) ? '（部分网盘不支持云端测试）' : '') + '。', 'ok');
+      }
+    }
+  } catch (error) {
+    if (manual) message('批量测试失败：' + error.message + hintOf(error), 'err');
+  } finally {
+    state.panAutoBusy = false;
+    render();
+  }
+}
+
 async function checkPanAccount(id) {
   if (state.panChecking) return;
   state.panChecking = id;
@@ -4748,6 +5156,14 @@ function onPanAction(button) {
   if (kind === 'reveal' || kind === 'hide') { revealPanAccount(id); return; }
   if (kind === 'delete') { deletePanAccount(id); return; }
   if (kind === 'check') { checkPanAccount(id); return; }
+  if (kind === 'check-all') { runPanCheckAll(true); return; }
+  if (kind === 'goto-notify') {
+    if (state.extraMode) { state.extraMode = null; renderExtra(); }
+    state.activeTab = 'notify';
+    render();
+    ensureRemoteData('notify').catch(() => null);
+    return;
+  }
   if (kind === 'edit') { editPanAccount(id); return; }
   if (kind === 'rescan') { rescanPanAccount(id); return; }
 }
@@ -4856,7 +5272,7 @@ function renderPanel() {
   const standaloneTab = state.activeTab === 'iptv-lib' || state.activeTab === 'iptv-plan'
     || state.activeTab === 'vod-lib' || state.activeTab === 'devices'
     || state.activeTab === 'update-lib' || state.activeTab === 'pan-lib'
-    || state.activeTab === 'bundles';
+    || state.activeTab === 'notify' || state.activeTab === 'bundles';
   if (!state.doc && !standaloneTab) {
     $('panel').innerHTML = '<p class="muted">请先点击右上角「连接并加载」。</p>';
     return;
@@ -4868,7 +5284,7 @@ function renderPanel() {
     'iptv-plan': renderIptvPlans,
     'vod-lib': renderVodLibrary, 'update-lib': renderUpdateLibrary,
     'pan-lib': renderPanLibrary,
-    devices: renderDevices };
+    devices: renderDevices, notify: renderNotify };
   const renderer = renderers[state.activeTab] || renderBundles;
   $('panel').innerHTML = renderer();
 }
@@ -5627,6 +6043,10 @@ async function ensureRemoteData(tab) {
     && state.panState !== 'ready' && state.panState !== 'loading') {
     jobs.push(loadPan(true));
   }
+  // 通知配置：网盘页的自动测试开关/失效通知勾选、通知页自身都要用。
+  if ((tab === 'notify' || tab === 'pan-lib') && !state.notify && state.notifyState !== 'loading') {
+    jobs.push(loadNotify(true));
+  }
   // 在线更新页要显示「几个套餐在引用这条版本」，套餐库也得就位。
   if ((tab === 'bundles' || tab === 'devices' || tab === 'update-lib')
     && state.bundleState !== 'ready' && state.bundleState !== 'loading') {
@@ -5663,8 +6083,10 @@ async function reloadAll() {
     state.bundleState = 'idle';
     state.libraryState = 'idle';
     state.panState = 'idle';
+    state.notifyState = 'idle';
     await Promise.all([
       loadCatalogOnly(), loadDevicesOnly(), loadLibrary(true), loadBundles(), loadPan(true),
+      loadNotify(true),
     ]);
     const online = arr(state.devices).filter((d) => d.online && !d.hidden).length;
     statusText('已就绪 · 在线 ' + online + ' / 共 ' + arr(state.devices).length + ' 台');
@@ -6019,7 +6441,9 @@ document.addEventListener('DOMContentLoaded', () => {
     render();
     // 套餐 / 源 / 终端页依赖的资源库、目录、设备表与「当前终端」无关，
     // 切过去就补一次，不需要先点「连接并加载」。
-    ensureRemoteData(state.activeTab).catch(() => null);
+    ensureRemoteData(state.activeTab)
+      .then(() => { if (state.activeTab === 'pan-lib') runPanCheckAll(false); })
+      .catch(() => null);
   });
 
   // ---- 套餐管理 ----
@@ -6097,6 +6521,10 @@ document.addEventListener('DOMContentLoaded', () => {
   });
   $('panel').addEventListener('input', (event) => {
     const target = event.target;
+    if (target.dataset.notifyField || target.dataset.notifyInput === 'name') {
+      onNotifyFormInput(target);
+      return;
+    }
     if (target.dataset.panInput) { onPanFormInput(target); return; }
     if (target.dataset.updInput || target.dataset.updUrl) { onUpdateFormInput(target); return; }
     if (target.dataset.libInput) {
@@ -6137,6 +6565,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
 
   $('panel').addEventListener('click', (event) => {
+    const notifyButton = event.target.closest('button[data-notify]');
+    if (notifyButton) { onNotifyAction(notifyButton); return; }
     const panButton = event.target.closest('button[data-pan]');
     if (panButton) { onPanAction(panButton); return; }
     const libButton = event.target.closest('button[data-lib]');
@@ -6154,6 +6584,21 @@ document.addEventListener('DOMContentLoaded', () => {
 
   $('panel').addEventListener('change', (event) => {
     const target = event.target;
+    if (target.dataset.notifySetting) { saveNotifySettings(target); return; }
+    if (target.dataset.notifyPick) {
+      const picked = new Set(arr(state.notify && state.notify.settings && state.notify.settings.channelIds));
+      if (target.checked) picked.add(target.dataset.notifyPick);
+      else picked.delete(target.dataset.notifyPick);
+      if (state.notify) state.notify.settings.channelIds = [...picked];
+      request('/api/notify', {
+        method: 'POST', write: true,
+        body: JSON.stringify({ action: 'settings', settings: { channelIds: [...picked] } }),
+      }).then(() => toast('失效通知渠道已保存')).catch((error) => {
+        message('保存失败：' + error.message + hintOf(error), 'err');
+      });
+      return;
+    }
+    if (target.dataset.notifyField || target.dataset.notifyInput) { onNotifyFormInput(target); return; }
     // 账号改名：输入时只改模型，失焦/回车才落库，避免每敲一个字一次请求。
     if (target.dataset.panInput === 'label' && target.dataset.id) {
       savePanLabel(target.dataset.id);

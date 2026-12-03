@@ -29,13 +29,90 @@ import {
   PAN_PROVIDERS, pollPanLogin, providerById, startPanLogin, supportsQrLogin, validatePanCookie,
 } from '../../_lib/pan_providers.js';
 import {
-  Conflict, countAffectedDevices, dropPanSession, PAN_LOGIN_TTL_MS, readPanLibrary,
-  readPanSession, writePanLibrary, writePanSession,
+  Conflict, countAffectedDevices, dropPanSession, PAN_LOGIN_TTL_MS, readNotifyConfig,
+  readPanLibrary, readPanSession, writePanLibrary, writePanSession,
 } from '../../_lib/storage.js';
+import { normalizeNotifyConfig, sendNotify } from '../../_lib/notify.js';
 
 export const onRequestOptions = optionsHandler;
 
 const clone = (value) => JSON.parse(JSON.stringify(value));
+
+/**
+ * 失效通知：在账号从「有效/未校验」翻到「失效」时推一次。
+ * 失败绝不影响校验结果本身（通知是尽力而为，账号状态才是主链路）。
+ */
+async function notifyInvalid(env, account, message) {
+  try {
+    const raw = await readNotifyConfig(env);
+    const { doc } = await normalizeNotifyConfig(env, raw);
+    const settings = doc.settings;
+    if (!settings.notifyOnInvalid || !settings.channelIds.length) return null;
+    const chosen = doc.channels.filter((c) => c.enabled && settings.channelIds.includes(c.id));
+    if (!chosen.length) return null;
+    // 同一账号 24 小时内只推一次，避免多轮自动校验反复轰炸。
+    if (account.notifiedAt && Date.now() - Date.parse(account.notifiedAt) < 24 * 60 * 60 * 1000) {
+      return null;
+    }
+    const title = `SUTV 网盘凭证失效：${account.label || account.provider}`;
+    const content = [
+      `网盘：${account.provider}`,
+      `备注：${account.label || '（无）'}`,
+      `写入位置：${account.prefsFile}`,
+      `原因：${message || '网盘返回未登录'}`,
+      `时间：${new Date().toLocaleString('zh-CN')}`,
+      '',
+      '处理：到编辑器「网盘配置」页重新扫码或点「编辑」重填 Cookie。',
+    ].join('\n');
+    const results = [];
+    for (const channel of chosen) {
+      const result = await sendNotify(env, channel, title, content);
+      results.push({ id: channel.id, name: channel.name, ...result });
+    }
+    // 记下通知时间（即使部分渠道失败，也别每轮重试全部渠道）。
+    await mutateLibrary(env, (current) => {
+      const hit = (current.accounts || []).find((item) => item.id === account.id);
+      if (hit) hit.notifiedAt = new Date().toISOString();
+      return current;
+    });
+    return results;
+  } catch (error) {
+    try { console.error('[pu_tv_cloud] pan invalid notify failed:', error.message); } catch (_) { /* 忽略 */ }
+    return null;
+  }
+}
+
+/** 校验单账号并回写状态；返回 {result, account, flipped}。 */
+async function checkAndStore(env, id) {
+  const library = await readPanLibrary(env);
+  const account = (library.accounts || []).find((item) => item.id === id);
+  if (!account) throw new HttpError(404, 'not_found', '找不到该网盘账号');
+  const opened = await openPanLibrary(env, { accounts: [account] });
+  const cookie = (opened.accounts[0] && opened.accounts[0].entries[0]
+    && opened.accounts[0].entries[0].value) || '';
+  const result = await validatePanCookie(account.provider, cookie);
+  let flipped = false;
+  const { library: written } = await mutateLibrary(env, (current) => {
+    const hit = (current.accounts || []).find((item) => item.id === id);
+    if (!hit) return null;
+    flipped = !!result.ok === false && !result.unsupported && hit.status !== 'invalid';
+    hit.status = result.ok ? 'ok' : (result.unsupported ? hit.status : 'invalid');
+    hit.statusMessage = result.message || '';
+    hit.verifiedAt = result.ok ? new Date().toISOString() : hit.verifiedAt;
+    if (result.nickname) hit.nickname = result.nickname;
+    // 恢复有效时清掉通知去重标记，下次再失效还能收到提醒。
+    if (result.ok) hit.notifiedAt = '';
+    hit.updatedAt = new Date().toISOString();
+    return current;
+  });
+  const updated = (written.accounts || []).find((item) => item.id === id) || account;
+  return {
+    result,
+    account: updated,
+    flipped,
+    verifiedAt: updated.verifiedAt || '',
+  };
+}
 
 function cryptoMode() {
   const subtle = globalThis.crypto && globalThis.crypto.subtle;
@@ -359,23 +436,9 @@ export async function onRequestPost(context) {
     if (action === 'check') {
       const id = String(body.id || '').trim();
       if (!id) throw new ConfigError('缺少账号 id');
-      const library = await readPanLibrary(env);
-      const account = (library.accounts || []).find((item) => item.id === id);
-      if (!account) throw new HttpError(404, 'not_found', '找不到该网盘账号');
-      const opened = await openPanLibrary(env, { accounts: [account] });
-      const cookie = (opened.accounts[0] && opened.accounts[0].entries[0]
-        && opened.accounts[0].entries[0].value) || '';
-      const result = await validatePanCookie(account.provider, cookie);
-      await mutateLibrary(env, (current) => {
-        const hit = (current.accounts || []).find((item) => item.id === id);
-        if (!hit) return null;
-        hit.status = result.ok ? 'ok' : (result.unsupported ? hit.status : 'invalid');
-        hit.statusMessage = result.message || '';
-        hit.verifiedAt = result.ok ? new Date().toISOString() : hit.verifiedAt;
-        if (result.nickname) hit.nickname = result.nickname;
-        hit.updatedAt = new Date().toISOString();
-        return current;
-      });
+      const { result, account, flipped, verifiedAt } = await checkAndStore(env, id);
+      const notifications = flipped
+        ? await notifyInvalid(env, account, result.message) : null;
       return send({
         env, request, status: 200,
         body: {
@@ -383,6 +446,46 @@ export async function onRequestPost(context) {
           unsupported: !!result.unsupported,
           nickname: result.nickname || '',
           message: result.message || '',
+          status: result.ok ? 'ok' : (result.unsupported ? (account.status || 'unverified') : 'invalid'),
+          verifiedAt,
+          notifications,
+        },
+      });
+    }
+
+    if (action === 'check-all') {
+      // 自动校验：逐个账号跑一遍。单账号失败不影响其余账号，逐个回写状态，
+      // 只有「有效 → 失效」翻转时才发通知。
+      const library = await readPanLibrary(env);
+      const accounts = Array.isArray(library.accounts) ? library.accounts : [];
+      const results = [];
+      for (const account of accounts) {
+        try {
+          const checked = await checkAndStore(env, account.id);
+          const notifications = checked.flipped
+            ? await notifyInvalid(env, checked.account, checked.result.message) : null;
+          results.push({
+            id: account.id,
+            label: account.label || account.provider,
+            ok: !!checked.result.ok,
+            unsupported: !!checked.result.unsupported,
+            message: checked.result.message || '',
+            notifications,
+          });
+        } catch (error) {
+          results.push({
+            id: account.id, label: account.label || account.provider,
+            ok: false, message: (error && error.message) || String(error),
+          });
+        }
+      }
+      return send({
+        env, request, status: 200,
+        body: {
+          total: results.length,
+          invalid: results.filter((item) => !item.ok && !item.unsupported).length,
+          checkedAt: new Date().toISOString(),
+          results,
         },
       });
     }

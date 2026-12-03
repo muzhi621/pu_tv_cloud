@@ -442,6 +442,36 @@ export async function dropPanSession(env, id) {
   await writeMeta(env, KEY_PAN_LOGIN(id), null);
 }
 
+/* ---------------- 通知渠道配置 ---------------- */
+
+/**
+ * 通知配置（`notify_current`）：与网盘账号库分开存，避免改渠道时碰 Cookie 的 revision。
+ * 敏感字段（token / API key / webhook）已由 _lib/notify.js 加密，本层不碰明文。
+ */
+const KEY_NOTIFY = 'notify_current';
+
+export async function readNotifyConfig(env) {
+  const db = await backend(env);
+  const value = await db.getJSON(KEY_NOTIFY);
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  return value;
+}
+
+export async function writeNotifyConfig(env, config, expectedRevision) {
+  const db = await backend(env);
+  const current = (await db.getJSON(KEY_NOTIFY)) || { revision: 0 };
+  const currentRevision = Number.isInteger(current.revision) ? current.revision : 0;
+  if (currentRevision !== expectedRevision) throw new Conflict(current);
+  const next = {
+    ...config,
+    schemaVersion: 1,
+    revision: expectedRevision + 1,
+    updatedAt: nowIso(),
+  };
+  await db.put(KEY_NOTIFY, JSON.stringify(next));
+  return next;
+}
+
 /** 统计「引用了这些库 id 且未锁定」的设备台数。 */
 export async function countAffectedDevices(env, refs = {}) {
   const packageIds = new Set(refs.packageIds || []);
