@@ -3716,7 +3716,7 @@ test('网盘账号库：加密存储、脱敏、引用展开与下发链路', as
     }
   });
 
-  await t.test('夸克换票：没拿到 __pus 绝不建号', async () => {
+  await t.test('夸克换票走 /account/info?st=；没拿到 __pus 绝不建号', async () => {
     const savedFetch = globalThis.fetch;
     let exchangeOk = true;
     const seen = [];
@@ -3725,29 +3725,23 @@ test('网盘账号库：加密存储、脱敏、引用展开与下发链路', as
     });
     globalThis.fetch = async (url, init = {}) => {
       const href = String(url);
-      const cookie = (init.headers && init.headers.Cookie) || '';
-      seen.push({ href, cookie });
-      if (href.includes('/cas/login') && href.includes('st=')) {
+      seen.push(href);
+      if (href.includes('/account/info')) {
         if (exchangeOk) {
-          // 正常表现：302 回 service，同时下发长期登录态 __pus。
-          return new Response('', {
-            status: 302,
+          // 真实行为：校验 service_ticket 并下发 __pus / __puus，顺带返回用户信息。
+          return new Response(JSON.stringify({
+            success: true, code: 'OK', data: { nickname: '夸克用户' },
+          }), {
+            status: 200,
             headers: {
-              location: 'https://pan.quark.cn/',
+              'content-type': 'application/json',
               'set-cookie': '__pus=PUSVALUE; Path=/; Domain=.quark.cn',
             },
           });
         }
-        // 拒票表现：直接回账号登录页，只给一个设备指纹 Cookie。
-        return new Response('<html>账号登录</html>', {
-          status: 200,
-          headers: { 'set-cookie': 'HTTP_REFER_ZZZ=fingerprint; Path=/' },
-        });
-      }
-      if (href.includes('/cas/login')) {
-        return new Response('<html>login</html>', {
-          status: 200,
-          headers: { 'set-cookie': 'HTTP_REFER_SESSION=sess123; Path=/' },
+        // 票据已失效时夸克真实返回：AUTH_ERROR:50051 Invalid service ticket
+        return jsonRes({
+          success: false, code: 'AUTH_ERROR:50051', msg: 'Invalid service ticket', data: null,
         });
       }
       if (href.includes('getTokenForQrcodeLogin')) {
@@ -3756,9 +3750,6 @@ test('网盘账号库：加密存储、脱敏、引用展开与下发链路', as
       if (href.includes('getServiceTicketByQrcodeToken')) {
         return jsonRes({ status: 2000000, data: { members: { service_ticket: 'TICKET1' } } });
       }
-      if (href.includes('clouddrive/member')) {
-        return jsonRes({ code: 0, data: { nickname: '夸克用户' } });
-      }
       return jsonRes({});
     };
     try {
@@ -3766,26 +3757,27 @@ test('网盘账号库：加密存储、脱敏、引用展开与下发链路', as
 
       const started = await json(await post({ action: 'login-start', provider: 'quark' }));
       assert.ok(started.sessionId, '要先拿到扫码会话');
-      // 建会话这一步不能省：不先打开登录页，CAS 换票时认不出会话。
-      const tokenCall = seen.find((item) => item.href.includes('getTokenForQrcodeLogin'));
-      assert.match(tokenCall.cookie, /HTTP_REFER_SESSION=sess123/,
-        '取 token 时就要带上登录页下发的会话 Cookie');
+      assert.equal(started.qr.type, 'content', '夸克二维码由前端自己渲染');
 
       const ok = await json(await post({ action: 'login-poll', sessionId: started.sessionId }));
       assert.equal(ok.status, 'confirmed');
       assert.ok(ok.account, '拿到 __pus 才建号');
+      // 换票必须打 pan.quark.cn/account/info?st=，不是 cas/login —— 后者压根不解析票据。
+      assert.ok(seen.some((u) => u.includes('/account/info?st=TICKET1')),
+        '换票请求要带 service_ticket 到 /account/info');
+      assert.ok(!seen.some((u) => u.includes('cas/login') && u.includes('TICKET1')),
+        '不能再去 cas/login 换票');
 
       const reveal = await json(await post({ action: 'reveal', id: ok.account.id }));
       const value = reveal.accounts[0].entries[0].value;
       assert.match(value, /__pus=PUSVALUE/, '保存的必须是登录态');
-      // 就是这条把上一版坑死了：HTTP_REFER_xxx 是 WAF 设备指纹，存进去必然 401。
-      assert.doesNotMatch(value, /HTTP_REFER/, '指纹 Cookie 不能混进凭据');
+      assert.doesNotMatch(value, /ctoken/, '游客态 ctoken 不能混进凭据');
 
       exchangeOk = false;
       const started2 = await json(await post({ action: 'login-start', provider: 'quark' }));
       const failed = await json(await post({ action: 'login-poll', sessionId: started2.sessionId }));
       assert.equal(failed.status, 'error', '换不到登录态必须报错，不能静默落库');
-      assert.match(failed.message, /没换到登录态/);
+      assert.match(failed.message, /AUTH_ERROR:50051/, '要把网盘给的原因带出来');
       const after = (await json(await list())).accounts.length;
       assert.equal(after, before + 1, '失败的扫码不许建号');
 

@@ -72,6 +72,7 @@ const state = {
   },
   panLogin: null,         // 扫码会话：{sessionId, provider, name, qr, tip, status, message, debug}
   panLoginTimer: 0,       // 轮询定时器句柄
+  panLoginBusy: false,    // 换票要连打好几个请求，防并发重入
   panManualOpen: false,   // 「手工填写 Cookie」表单是否展开
   doc: null,
   original: null,
@@ -4097,6 +4098,7 @@ function renderPanLogin() {
     + '拿到后立刻加密存进云端账号库，编辑器默认看不到明文。</p>'
     + '<div class="toolbar">'
     + (dead ? '<button class="primary" data-pan="login-restart">重新扫码</button>' : '')
+    + (debug.length ? '<button class="ghost" data-pan="copy-debug">复制排查信息</button>' : '')
     + '<button class="ghost" data-pan="login-cancel">关闭</button></div>';
 }
 
@@ -4105,6 +4107,8 @@ function stopPanPolling() {
     window.clearInterval(state.panLoginTimer);
     state.panLoginTimer = 0;
   }
+  // 停止轮询时顺手释放重入锁，否则重新扫码的第一轮会被上一轮的锁挡住。
+  state.panLoginBusy = false;
 }
 
 async function startPanLogin() {
@@ -4156,12 +4160,15 @@ async function startPanLogin() {
 async function pollPanLogin() {
   const login = state.panLogin;
   if (!login || !login.sessionId) return;
+  // 换票要连打好几个请求，单次轮询可能超过 2.5 秒的间隔；不防重入会并发换票。
+  if (state.panLoginBusy) return;
   if (login.expiresAt && Date.parse(login.expiresAt) < Date.now()) {
     stopPanPolling();
     state.panLogin = { ...login, status: 'expired' };
     renderPanLogin();
     return;
   }
+  state.panLoginBusy = true;
   try {
     const data = await request('/api/pan', {
       method: 'POST',
@@ -4197,6 +4204,8 @@ async function pollPanLogin() {
   } catch (error) {
     state.panLogin = { ...state.panLogin, status: 'error', message: error.message };
     renderPanLogin();
+  } finally {
+    state.panLoginBusy = false;
   }
 }
 
@@ -4711,6 +4720,20 @@ function onPanAction(button) {
     return;
   }
   if (kind === 'login-start' || kind === 'login-restart') { startPanLogin(); return; }
+  if (kind === 'copy-debug') {
+    // 只复制接口状态与 cookie 名，不含值：给排查用，复制出去也不泄露凭据。
+    const text = arr(state.panLogin && state.panLogin.debug)
+      .map((item) => `[${item.step}] HTTP ${item.status}\n${item.body || ''}`)
+      .join('\n\n');
+    if (!text) { message('还没有可复制的信息。', 'err'); return; }
+    const done = () => toast('排查信息已复制，直接粘给我就行');
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done).catch(() => message(text, 'err'));
+    } else {
+      message(text, 'err');
+    }
+    return;
+  }
   if (kind === 'login-cancel') { closePanLogin(); return; }
   if (kind === 'manual-toggle') { state.panManualOpen = !state.panManualOpen; render(); return; }
   if (kind === 'manual-cancel') {

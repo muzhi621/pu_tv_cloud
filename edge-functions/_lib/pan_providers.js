@@ -7,7 +7,9 @@
  *
  * 这里的端点都是从各网盘 Web 登录页的实际请求里核对出来的（2026-12-03 实测）：
  *   夸克  : uop.quark.cn/cas/ajax/getTokenForQrcodeLogin
- *           → getServiceTicketByQrcodeToken → cas/login?st= 换 Cookie
+ *           → getServiceTicketByQrcodeToken
+ *           → pan.quark.cn/account/info?st=<ticket> 换 Cookie
+ *           （注意不是 cas/login：实测它压根不解析 st 参数）
  *   115   : qrcodeapi.115.com/api/1.0/web/1.0/token/ → passportapi…/check/sso 换 Cookie
  *   百度  : passport.baidu.com/v2/api/getqrcode → channel/unicast → v 里带 BDUSS
  * 其它网盘（阿里云盘/123/天翼/迅雷…）的登录态是 token 而非 Cookie，形态与
@@ -262,36 +264,25 @@ function parseJson(text) {
 
 async function quarkStart() {
   const debug = [];
-  const referer = 'https://pan.quark.cn/';
-  const service = encodeURIComponent('https://pan.quark.cn/');
-  const jar = new Map();
-  // 浏览器的顺序是「先打开登录页 → 页面上取二维码 token」，两步共用同一个会话。
-  // 我们原来直接打 getTokenForQrcodeLogin，少了这一步：CAS 换票时认不出会话，
-  // 直接回登录表单，于是一个登录态都拿不到，只剩下 HTTP_REFER_xxx 这种指纹 Cookie。
-  const page = await request(
-    `https://uop.quark.cn/cas/login?client_id=532&ssb=weblogin&service=${service}`,
-    { headers: { Referer: referer } },
-  );
-  for (const [name, value] of cookiePairs(page.cookies)) jar.set(name, value);
   const res = await request(
     `https://uop.quark.cn/cas/ajax/getTokenForQrcodeLogin?client_id=532&v=1.2&request_id=${randHex(16)}`,
-    { headers: { Referer: referer, ...(jar.size ? { Cookie: joinCookies(jar) } : {}) } },
+    { headers: { Referer: 'https://pan.quark.cn/' } },
   );
-  for (const [name, value] of cookiePairs(res.cookies)) jar.set(name, value);
-  debug.push({
-    step: 'getTokenForQrcodeLogin',
-    status: res.status,
-    // 只记名字，不记值：Cookie 值就是凭据，不能进日志。
-    body: `会话 cookie ${jar.size} 个（${[...jar.keys()].join(',') || '无'}）`,
-  });
   const token = res.json && res.json.data && res.json.data.members
     && res.json.data.members.token;
+  debug.push({
+    step: 'getTokenForQrcodeLogin',
+    // 只记状态，不记 token 值（它等于一次性的登录凭据）。
+    status: res.status,
+    body: token ? '已拿到扫码 token' : snippet(res.text),
+  });
   if (!token) {
     return { ok: false, message: '夸克没有返回扫码 token（接口可能变了）', debug };
   }
   return {
     ok: true,
-    session: { token, cookie: joinCookies(jar) },
+    session: { token },
+    // 前端就是这么拼的：su.quark.cn/4_eMHBJ + token/client_id/ssb/uc_param_str。
     qr: {
       type: 'content',
       content: `https://su.quark.cn/4_eMHBJ?token=${encodeURIComponent(token)}`
@@ -302,53 +293,48 @@ async function quarkStart() {
   };
 }
 
-/** 拿 service_ticket 换 Cookie：CAS 登录端点会 Set-Cookie，再跟一跳拿 pan 域的 Cookie。 */
+/**
+ * 用 service_ticket 换登录态 Cookie。
+ *
+ * 这是从夸克网页版前端扒出来的真实做法：拿到 ticket 后请求
+ * `https://pan.quark.cn/account/info?st=<ticket>`，由网盘自己校验票据并下发
+ * `__pus` / `__puus`。
+ *
+ * 之前一直走 `uop.quark.cn/cas/login?...&st=`，那条路是错的 —— 实测带不带票据
+ * 返回的 HTML 完全一致（只有随机 token 和时间戳不同），说明 cas/login 压根不解析
+ * st 参数，于是永远「已确认登录，但 CAS 返回了登录表单」。
+ */
 async function quarkExchange(ticket, sessionCookie) {
   const debug = [];
-  const referer = 'https://pan.quark.cn/';
-  // 会话 Cookie 必须跟着换票请求一起走，否则 CAS 只当匿名访问 → 回登录表单。
   const jar = parseCookieString(sessionCookie);
-  const service = encodeURIComponent('https://pan.quark.cn/');
-  // HTTP_REFER_* 这类设备指纹只有 5 分钟寿命，用户扫码慢一点就过期了。
-  // 换票前重新打开一次登录页刷新指纹，和浏览器（页面一直开着、随时点确认）一致。
-  const page = await request(
-    `https://uop.quark.cn/cas/login?client_id=532&ssb=weblogin&service=${service}`,
-    { headers: { Referer: referer, ...(jar.size ? { Cookie: joinCookies(jar) } : {}) } },
+  const res = await request(
+    `https://pan.quark.cn/account/info?st=${encodeURIComponent(ticket)}`,
+    {
+      headers: {
+        Referer: 'https://pan.quark.cn/',
+        ...(jar.size ? { Cookie: joinCookies(jar) } : {}),
+      },
+    },
   );
-  let refreshed = 0;
-  for (const [name, value] of cookiePairs(page.cookies)) {
-    if (!jar.has(name)) refreshed += 1;
-    jar.set(name, value);
-  }
+  const fresh = cookiePairs(res.cookies);
+  for (const [name, value] of fresh) jar.set(name, value);
+  const json = res.json || {};
   debug.push({
-    step: 'cas/refresh',
-    status: page.status,
-    body: `刷新会话 cookie（新增 ${refreshed} 个，合计 ${jar.size} 个）`,
+    step: 'pan/account/info',
+    status: res.status,
+    body: `code=${json.code || '-'}｜msg=${json.msg || '-'}`
+      + `｜本跳新 cookie=${[...fresh.keys()].join(',') || '无'}`,
   });
-  let url = `https://uop.quark.cn/cas/login?client_id=532&ssb=weblogin&service=${service}`
-    + `&st=${encodeURIComponent(ticket)}`;
-  for (let hop = 0; hop < 5; hop += 1) {
-    const res = await request(url, {
-      headers: { Referer: referer, ...(jar.size ? { Cookie: joinCookies(jar) } : {}) },
-    });
-    const fresh = cookiePairs(res.cookies);
-    for (const [name, value] of fresh) jar.set(name, value);
-    const location = res.headers.get('location');
-    debug.push({
-      step: `cas/login hop${hop + 1}`,
-      status: res.status,
-      body: `location=${location || '-'}｜本跳新 cookie=${[...fresh.keys()].join(',') || '无'}`,
-    });
-    if (!location) break;
-    const next = new URL(location, url);
-    if (!/(^|\.)quark\.cn$/.test(next.hostname)) break;
-    url = next.href;
-  }
+  // ctoken 是游客态、HTTP_REFER_* 是指纹，都不是登录态，不能写进账号库。
   const business = [...jar.entries()].filter(([name]) => !isQuarkNoise(name));
   const cookie = business.map(([name, value]) => `${name}=${value}`).join('; ');
+  const data = json.data || {};
   return {
     cookie,
     hasLogin: hasQuarkLogin(cookie),
+    nickname: data.nickname || data.nick_name || '',
+    code: json.code || '',
+    msg: json.msg || '',
     names: [...jar.keys()],
     debug,
   };
@@ -384,26 +370,34 @@ async function quarkPoll(session) {
   );
   const json = res.json || {};
   if (json.status === 2000000 && json.data && json.data.members && json.data.members.service_ticket) {
-    const ticket = json.data.members.service_ticket;
+    const members = json.data.members;
+    const ticket = members.service_ticket;
     const exchange = await quarkExchange(ticket, session.cookie || '');
+    // 顺手把响应里的字段名记下来（不记值）：如果哪天夸克改成直接回 Cookie，
+    // 这里能第一时间看出来，而不是继续死磕 CAS。
+    const debug = [
+      { step: 'ticket', status: res.status, body: `members 字段=${Object.keys(members).join(',')}` },
+      ...exchange.debug,
+    ];
     if (!exchange.hasLogin) {
-      // 拿到票据却换不出登录态，多半是 CAS 拒票（回登录表单）。这种 Cookie 存进库里
-      // 只会得到一个「已失活」的账号，所以宁可报错让用户重扫，也不要静默落库。
+      // 拿到票据却换不出登录态：要么票据过期，要么网盘改了换票方式。
+      // 这种 Cookie 存进库里只会得到一个「已失活」的账号，所以宁可报错让用户重扫。
       return {
         status: 'error',
-        message: '已确认登录，但没换到登录态 Cookie（CAS 返回了登录表单）。'
-          + `收到的 cookie：${exchange.names.join(', ') || '无'}。请关掉弹窗重扫一次。`,
-        debug: exchange.debug,
+        message: '已确认登录，但网盘拒绝了这个票据'
+          + (exchange.code ? `（${exchange.code}${exchange.msg ? '：' + exchange.msg : ''}）` : '')
+          + '。请关掉弹窗重扫一次。',
+        debug,
       };
     }
     const check = await quarkValidate(exchange.cookie);
     return {
       status: 'confirmed',
       cookie: exchange.cookie,
-      nickname: check.nickname,
+      nickname: exchange.nickname || check.nickname,
       message: check.ok ? '' : check.message,
       verified: check.ok,
-      debug: exchange.debug,
+      debug,
     };
   }
   // token 已不存在（过期或被消费）：直接判失效，别让它无限转圈。
