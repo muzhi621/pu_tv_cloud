@@ -309,6 +309,22 @@ async function quarkExchange(ticket, sessionCookie) {
   // 会话 Cookie 必须跟着换票请求一起走，否则 CAS 只当匿名访问 → 回登录表单。
   const jar = parseCookieString(sessionCookie);
   const service = encodeURIComponent('https://pan.quark.cn/');
+  // HTTP_REFER_* 这类设备指纹只有 5 分钟寿命，用户扫码慢一点就过期了。
+  // 换票前重新打开一次登录页刷新指纹，和浏览器（页面一直开着、随时点确认）一致。
+  const page = await request(
+    `https://uop.quark.cn/cas/login?client_id=532&ssb=weblogin&service=${service}`,
+    { headers: { Referer: referer, ...(jar.size ? { Cookie: joinCookies(jar) } : {}) } },
+  );
+  let refreshed = 0;
+  for (const [name, value] of cookiePairs(page.cookies)) {
+    if (!jar.has(name)) refreshed += 1;
+    jar.set(name, value);
+  }
+  debug.push({
+    step: 'cas/refresh',
+    status: page.status,
+    body: `刷新会话 cookie（新增 ${refreshed} 个，合计 ${jar.size} 个）`,
+  });
   let url = `https://uop.quark.cn/cas/login?client_id=532&ssb=weblogin&service=${service}`
     + `&st=${encodeURIComponent(ticket)}`;
   for (let hop = 0; hop < 5; hop += 1) {
