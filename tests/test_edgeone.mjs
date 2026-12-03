@@ -3716,6 +3716,85 @@ test('网盘账号库：加密存储、脱敏、引用展开与下发链路', as
     }
   });
 
+  await t.test('夸克换票：没拿到 __pus 绝不建号', async () => {
+    const savedFetch = globalThis.fetch;
+    let exchangeOk = true;
+    const seen = [];
+    const jsonRes = (payload) => new Response(JSON.stringify(payload), {
+      status: 200, headers: { 'content-type': 'application/json' },
+    });
+    globalThis.fetch = async (url, init = {}) => {
+      const href = String(url);
+      const cookie = (init.headers && init.headers.Cookie) || '';
+      seen.push({ href, cookie });
+      if (href.includes('/cas/login') && href.includes('st=')) {
+        if (exchangeOk) {
+          // 正常表现：302 回 service，同时下发长期登录态 __pus。
+          return new Response('', {
+            status: 302,
+            headers: {
+              location: 'https://pan.quark.cn/',
+              'set-cookie': '__pus=PUSVALUE; Path=/; Domain=.quark.cn',
+            },
+          });
+        }
+        // 拒票表现：直接回账号登录页，只给一个设备指纹 Cookie。
+        return new Response('<html>账号登录</html>', {
+          status: 200,
+          headers: { 'set-cookie': 'HTTP_REFER_ZZZ=fingerprint; Path=/' },
+        });
+      }
+      if (href.includes('/cas/login')) {
+        return new Response('<html>login</html>', {
+          status: 200,
+          headers: { 'set-cookie': 'HTTP_REFER_SESSION=sess123; Path=/' },
+        });
+      }
+      if (href.includes('getTokenForQrcodeLogin')) {
+        return jsonRes({ status: 2000000, data: { members: { token: 'TK1' } } });
+      }
+      if (href.includes('getServiceTicketByQrcodeToken')) {
+        return jsonRes({ status: 2000000, data: { members: { service_ticket: 'TICKET1' } } });
+      }
+      if (href.includes('clouddrive/member')) {
+        return jsonRes({ code: 0, data: { nickname: '夸克用户' } });
+      }
+      return jsonRes({});
+    };
+    try {
+      const before = (await json(await list())).accounts.length;
+
+      const started = await json(await post({ action: 'login-start', provider: 'quark' }));
+      assert.ok(started.sessionId, '要先拿到扫码会话');
+      // 建会话这一步不能省：不先打开登录页，CAS 换票时认不出会话。
+      const tokenCall = seen.find((item) => item.href.includes('getTokenForQrcodeLogin'));
+      assert.match(tokenCall.cookie, /HTTP_REFER_SESSION=sess123/,
+        '取 token 时就要带上登录页下发的会话 Cookie');
+
+      const ok = await json(await post({ action: 'login-poll', sessionId: started.sessionId }));
+      assert.equal(ok.status, 'confirmed');
+      assert.ok(ok.account, '拿到 __pus 才建号');
+
+      const reveal = await json(await post({ action: 'reveal', id: ok.account.id }));
+      const value = reveal.accounts[0].entries[0].value;
+      assert.match(value, /__pus=PUSVALUE/, '保存的必须是登录态');
+      // 就是这条把上一版坑死了：HTTP_REFER_xxx 是 WAF 设备指纹，存进去必然 401。
+      assert.doesNotMatch(value, /HTTP_REFER/, '指纹 Cookie 不能混进凭据');
+
+      exchangeOk = false;
+      const started2 = await json(await post({ action: 'login-start', provider: 'quark' }));
+      const failed = await json(await post({ action: 'login-poll', sessionId: started2.sessionId }));
+      assert.equal(failed.status, 'error', '换不到登录态必须报错，不能静默落库');
+      assert.match(failed.message, /没换到登录态/);
+      const after = (await json(await list())).accounts.length;
+      assert.equal(after, before + 1, '失败的扫码不许建号');
+
+      await post({ action: 'delete', id: ok.account.id });
+    } finally {
+      globalThis.fetch = savedFetch;
+    }
+  });
+
   await t.test('账号数量与文件名白名单', async () => {
     const bad = await post({
       action: 'save',

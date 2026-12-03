@@ -4071,6 +4071,7 @@ function renderPanLogin() {
   } else {
     qr = '<p class="muted">这个网盘没有返回二维码。</p>';
   }
+  const dead = login.status === 'error' || login.status === 'expired';
   const debug = arr(login.debug);
   const debugHtml = debug.length
     ? '<details class="pan-debug"><summary>接口原始返回（排查用）</summary><pre>'
@@ -4086,14 +4087,17 @@ function renderPanLogin() {
     : '';
   host.innerHTML = '<h2>扫码登录 · ' + esc(login.name || providerName(login.provider)) + '</h2>'
     + '<p class="meta">' + esc(login.tip || '') + '</p>'
-    + '<div class="pan-qr">' + qr + '</div>'
+    // 二维码作废后还挂在屏幕上只会让人白扫一次，直接收起来换成「重新扫码」。
+    + (dead ? '' : '<div class="pan-qr">' + qr + '</div>')
     + '<p class="pan-login-state' + (login.status === 'error' ? ' err' : '') + '">'
     + esc(panLoginState(login)) + '</p>'
     + trace
     + debugHtml
     + '<p class="hint">扫码只拿到「登录态」（Cookie），不会保存网盘账号密码。'
     + '拿到后立刻加密存进云端账号库，编辑器默认看不到明文。</p>'
-    + '<div class="toolbar"><button class="ghost" data-pan="login-cancel">关闭</button></div>';
+    + '<div class="toolbar">'
+    + (dead ? '<button class="primary" data-pan="login-restart">重新扫码</button>' : '')
+    + '<button class="ghost" data-pan="login-cancel">关闭</button></div>';
 }
 
 function stopPanPolling() {
@@ -4181,9 +4185,8 @@ async function pollPanLogin() {
       render();
       return;
     }
-    if (data.status === 'expired') stopPanPolling();
-    // wait / scanned / error / expired：只更新状态，不打断轮询（error 也继续，
-    // 用户重新扫一次同一个二维码往往就过了；真过期会返回 expired 并停）。
+    // error / expired 都是终态：服务端已丢弃本次扫码会话，再轮询只会重复报错。
+    if (data.status === 'error' || data.status === 'expired') stopPanPolling();
     state.panLogin = {
       ...state.panLogin,
       status: data.status || 'wait',
@@ -4202,6 +4205,13 @@ async function closePanLogin() {
   stopPanPolling();
   state.panLogin = null;
   renderPanLogin();
+  // 「重新扫码刷新某个账号」的上下文只对这一次扫码有效，关掉就复位。
+  // 不复位的话，下次点「扫码登录」会莫名其妙覆盖掉上一次那个账号。
+  if (state.panForm.editId) {
+    state.panForm.editId = '';
+    state.panForm.editLabel = '';
+    render();
+  }
   if (login && login.sessionId && login.status !== 'confirmed') {
     // 尽力而为：取消会话，别在 KV 里留一个 10 分钟的空壳。
     try {
@@ -4700,7 +4710,7 @@ function onPanAction(button) {
     ensureRemoteData('pan-lib').catch(() => null);
     return;
   }
-  if (kind === 'login-start') { startPanLogin(); return; }
+  if (kind === 'login-start' || kind === 'login-restart') { startPanLogin(); return; }
   if (kind === 'login-cancel') { closePanLogin(); return; }
   if (kind === 'manual-toggle') { state.panManualOpen = !state.panManualOpen; render(); return; }
   if (kind === 'manual-cancel') {

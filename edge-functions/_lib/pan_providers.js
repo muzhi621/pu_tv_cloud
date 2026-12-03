@@ -197,6 +197,28 @@ function joinCookies(map, skip = () => false) {
     .join('; ');
 }
 
+/** 把 `a=1; b=2` 形态的 Cookie 串解回 Map（与 cookiePairs 的入参格式不同）。 */
+function parseCookieString(cookie) {
+  return cookiePairs(String(cookie || '').split(';'));
+}
+
+/**
+ * 夸克的反爬 / 埋点 Cookie：
+ * - `HTTP_REFER_xxxxxx` 是设备指纹（每次下发随机名，5 分钟过期），丢进真正的凭据里
+ *   只会让校验接口返回 401 —— 因为它不是登录态，只是 WAF 票据；
+ * - `_UP_*` 是 CAS 埋点，`acw_tc` 是 Tengine WAF 票据，`ctoken` 是首页游客态。
+ * 会话内部必须带着它们（否则 CAS 认不出会话），但最终写进账号库的只能是业务 Cookie。
+ */
+function isQuarkNoise(name) {
+  return /^_UP_/i.test(name) || /^HTTP_REFER/i.test(name)
+    || name === 'acw_tc' || name === 'ctoken';
+}
+
+/** 登录态的唯一判据：`__pus`（长期）或 `__puus`（短期）。 */
+function hasQuarkLogin(cookie) {
+  return /(^|;\s*)__pu(s|us)=/.test(String(cookie || ''));
+}
+
 async function request(url, init = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), init.timeout || TIMEOUT_MS);
@@ -240,11 +262,28 @@ function parseJson(text) {
 
 async function quarkStart() {
   const debug = [];
+  const referer = 'https://pan.quark.cn/';
+  const service = encodeURIComponent('https://pan.quark.cn/');
+  const jar = new Map();
+  // 浏览器的顺序是「先打开登录页 → 页面上取二维码 token」，两步共用同一个会话。
+  // 我们原来直接打 getTokenForQrcodeLogin，少了这一步：CAS 换票时认不出会话，
+  // 直接回登录表单，于是一个登录态都拿不到，只剩下 HTTP_REFER_xxx 这种指纹 Cookie。
+  const page = await request(
+    `https://uop.quark.cn/cas/login?client_id=532&ssb=weblogin&service=${service}`,
+    { headers: { Referer: referer } },
+  );
+  for (const [name, value] of cookiePairs(page.cookies)) jar.set(name, value);
   const res = await request(
     `https://uop.quark.cn/cas/ajax/getTokenForQrcodeLogin?client_id=532&v=1.2&request_id=${randHex(16)}`,
-    { headers: { Referer: 'https://pan.quark.cn/' } },
+    { headers: { Referer: referer, ...(jar.size ? { Cookie: joinCookies(jar) } : {}) } },
   );
-  debug.push({ step: 'getTokenForQrcodeLogin', status: res.status, body: snippet(res.text) });
+  for (const [name, value] of cookiePairs(res.cookies)) jar.set(name, value);
+  debug.push({
+    step: 'getTokenForQrcodeLogin',
+    status: res.status,
+    // 只记名字，不记值：Cookie 值就是凭据，不能进日志。
+    body: `会话 cookie ${jar.size} 个（${[...jar.keys()].join(',') || '无'}）`,
+  });
   const token = res.json && res.json.data && res.json.data.members
     && res.json.data.members.token;
   if (!token) {
@@ -252,7 +291,7 @@ async function quarkStart() {
   }
   return {
     ok: true,
-    session: { token },
+    session: { token, cookie: joinCookies(jar) },
     qr: {
       type: 'content',
       content: `https://su.quark.cn/4_eMHBJ?token=${encodeURIComponent(token)}`
@@ -264,26 +303,39 @@ async function quarkStart() {
 }
 
 /** 拿 service_ticket 换 Cookie：CAS 登录端点会 Set-Cookie，再跟一跳拿 pan 域的 Cookie。 */
-async function quarkExchange(ticket) {
+async function quarkExchange(ticket, sessionCookie) {
   const debug = [];
-  const jar = new Map();
+  const referer = 'https://pan.quark.cn/';
+  // 会话 Cookie 必须跟着换票请求一起走，否则 CAS 只当匿名访问 → 回登录表单。
+  const jar = parseCookieString(sessionCookie);
   const service = encodeURIComponent('https://pan.quark.cn/');
   let url = `https://uop.quark.cn/cas/login?client_id=532&ssb=weblogin&service=${service}`
     + `&st=${encodeURIComponent(ticket)}`;
-  for (let hop = 0; hop < 4; hop += 1) {
-    const res = await request(url, { headers: { Referer: 'https://pan.quark.cn/' } });
-    for (const [name, value] of cookiePairs(res.cookies)) jar.set(name, value);
-    debug.push({ step: `cas/login hop${hop + 1}`, status: res.status, body: snippet(res.text) });
+  for (let hop = 0; hop < 5; hop += 1) {
+    const res = await request(url, {
+      headers: { Referer: referer, ...(jar.size ? { Cookie: joinCookies(jar) } : {}) },
+    });
+    const fresh = cookiePairs(res.cookies);
+    for (const [name, value] of fresh) jar.set(name, value);
     const location = res.headers.get('location');
+    debug.push({
+      step: `cas/login hop${hop + 1}`,
+      status: res.status,
+      body: `location=${location || '-'}｜本跳新 cookie=${[...fresh.keys()].join(',') || '无'}`,
+    });
     if (!location) break;
     const next = new URL(location, url);
     if (!/(^|\.)quark\.cn$/.test(next.hostname)) break;
     url = next.href;
   }
-  // 只保留业务 Cookie：_UP_* 是 CAS 埋点、acw_tc 是 WAF 票据，带上去只会让
-  // jar 的 Cookie 串变长，没有任何鉴权作用。
-  const cookie = joinCookies(jar, (name) => name.startsWith('_UP_') || name === 'acw_tc');
-  return { cookie, debug, count: jar.size };
+  const business = [...jar.entries()].filter(([name]) => !isQuarkNoise(name));
+  const cookie = business.map(([name, value]) => `${name}=${value}`).join('; ');
+  return {
+    cookie,
+    hasLogin: hasQuarkLogin(cookie),
+    names: [...jar.keys()],
+    debug,
+  };
 }
 
 async function quarkValidate(cookie) {
@@ -300,22 +352,31 @@ async function quarkValidate(cookie) {
 }
 
 async function quarkPoll(session) {
+  const referer = 'https://pan.quark.cn/';
   // `client_id` 必须带：少了它夸克认不出这个 token，恒返回 50004002「Token Not Found」，
   // 表现出来就是「手机上明明扫了，页面一直等待扫码」。带上才是正常的
   // 50004001「Query result is empty」（尚未扫码）。
   const res = await request(
     'https://uop.quark.cn/cas/ajax/getServiceTicketByQrcodeToken'
       + `?token=${encodeURIComponent(session.token)}&client_id=532`,
-    { headers: { Referer: 'https://pan.quark.cn/' } },
+    {
+      headers: {
+        Referer: referer,
+        ...(session.cookie ? { Cookie: session.cookie } : {}),
+      },
+    },
   );
   const json = res.json || {};
   if (json.status === 2000000 && json.data && json.data.members && json.data.members.service_ticket) {
     const ticket = json.data.members.service_ticket;
-    const exchange = await quarkExchange(ticket);
-    if (!exchange.cookie) {
+    const exchange = await quarkExchange(ticket, session.cookie || '');
+    if (!exchange.hasLogin) {
+      // 拿到票据却换不出登录态，多半是 CAS 拒票（回登录表单）。这种 Cookie 存进库里
+      // 只会得到一个「已失活」的账号，所以宁可报错让用户重扫，也不要静默落库。
       return {
         status: 'error',
-        message: '已确认登录，但换 Cookie 失败（CAS 端点可能改了）',
+        message: '已确认登录，但没换到登录态 Cookie（CAS 返回了登录表单）。'
+          + `收到的 cookie：${exchange.names.join(', ') || '无'}。请关掉弹窗重扫一次。`,
         debug: exchange.debug,
       };
     }

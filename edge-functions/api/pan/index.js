@@ -220,6 +220,11 @@ export async function onRequestPost(context) {
       }
       const result = await pollPanLogin(stored.provider, stored.session);
       if (result.status !== 'confirmed') {
+        // 票据是一次性的：失败或过期后再轮询同一个 session 也只会重复拿到同样的结果，
+        // 直接丢掉，让前端明确提示「重新扫码」。
+        if (result.status === 'error' || result.status === 'expired') {
+          await dropPanSession(env, id);
+        }
         return send({
           env, request, status: 200,
           body: {
