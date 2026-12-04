@@ -1497,13 +1497,22 @@ export const PAN_JAR_PREFS_FILE = 'NewWexFnw_preferences.xml';
  */
 const PAN_JAR_SELF_MANAGED = new Set(['quark']);
 
-/** `wx_uc_cookie` → `wex_uc_cookie`：同一份值补齐 jar 真正读取的键名。 */
+/** `wx_uc_cookie` → `wex_uc_cookie` + `pan_credential_uc`：补齐 jar 读取的键。 */
 function mirrorJarKeys(entries) {
   const list = [];
+  const marked = new Set();
   for (const entry of entries) {
     const hit = /^wx_([a-z0-9]+)_cookie$/.exec(String(entry.key || ''));
     if (!hit || PAN_JAR_SELF_MANAGED.has(hit[1])) continue;
-    list.push({ key: `wex_${hit[1]}_cookie`, value: entry.value });
+    const id = hit[1];
+    list.push({ key: `wex_${id}_cookie`, value: entry.value });
+    // `pan_credential_<网盘>` 是「这个网盘已配置」的凭据记录：真机里 quark 那条是
+    // 13 字的 {"a":"quark"}。只写 cookie 不写它，auth() 会在读 Cookie 之前就判定
+    // 「还没有配置」，表现成「文件里明明有 wex_uc_cookie，终端还说没配 UC」。
+    if (!marked.has(id)) {
+      marked.add(id);
+      list.push({ key: `pan_credential_${id}`, value: `{"a":"${id}"}` });
+    }
   }
   return list;
 }

@@ -1426,15 +1426,25 @@ def expand_pan(sections: dict, pan_library: dict | None = None) -> dict:
     targets = [{"prefsFile": name, "entries": items} for name, items in by_file.items()]
     # 镜像一份到 jar 真正读的 prefs 文件：云端历史配置写 `wx_` 前缀，jar 读 `wex_`。
     mirrored: list[dict] = []
+    marked: set[str] = set()
     for target in targets:
         for item in target["entries"]:
             hit = PAN_JAR_KEY_RE.match(item["key"])
             if not hit or hit.group(1) in PAN_JAR_SELF_MANAGED:
                 continue
+            pan_id = hit.group(1)
             mirrored.append({
-                "key": "wex_%s_cookie" % hit.group(1),
+                "key": "wex_%s_cookie" % pan_id,
                 "value": item["value"],
             })
+            # pan_credential_<网盘> 是「已配置」的凭据记录（quark 那条是
+            # {"a":"quark"}）。少了它，auth() 在读 Cookie 之前就判定没配置。
+            if pan_id not in marked:
+                marked.add(pan_id)
+                mirrored.append({
+                    "key": "pan_credential_%s" % pan_id,
+                    "value": '{"a":"%s"}' % pan_id,
+                })
     if mirrored:
         add_target(PAN_JAR_PREFS_FILE, mirrored)
         targets = [{"prefsFile": name, "entries": items}

@@ -790,8 +790,13 @@ GitHub，终端只请求自己的域名（和拉配置同一个域名，一定�
 
   ```json
   { "prefsFile": "NewWexFnw_preferences.xml",
-    "entries": [{ "key": "wex_uc_cookie", "value": "…" }] }
+    "entries": [{ "key": "wex_uc_cookie", "value": "…" },
+                { "key": "pan_credential_uc", "value": "{\"a\":\"uc\"}" }] }
   ```
+
+  `pan_credential_<网盘>` 是「该网盘已配置」的凭据记录（真机里 quark 那条是 13 字的
+  `{"a":"quark"}`）。只有 cookie 没有这条记录时，jar 的 `auth()` 会在读 Cookie 之前
+  就判定「还没有配置」。
 
   夸克除外：jar 会自己登录夸克并回写完整 Cookie，云端那份往往只有 `__pus` 半截，
   覆盖过去会把更长的值降级，所以维持 jar 自管。镜像目标排在最后，老客户端不受影响。

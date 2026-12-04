@@ -1426,7 +1426,8 @@ class ExpandPanMirrorTests(unittest.TestCase):
         files = {t["prefsFile"]: t["entries"] for t in out["pan"]["targets"]}
         self.assertIn("NewWexFnw_preferences.xml", files)
         self.assertEqual([e["key"] for e in files["NewWexFnw_preferences.xml"]],
-                         ["wex_uc_cookie"])
+                         ["wex_uc_cookie", "pan_credential_uc"])
+        self.assertEqual(files["NewWexFnw_preferences.xml"][1]["value"], '{"a":"uc"}')
         self.assertEqual(files["NewWexFnw_preferences.xml"][0]["value"],
                          "cToken=abc; __puus=def")
 
