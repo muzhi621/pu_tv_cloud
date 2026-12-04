@@ -78,6 +78,9 @@ MAX_NAV_ICON_LEN = 64
 _VERSION_RE = re.compile(r"^\d+(?:\.\d+){0,3}$")
 _URL_RE = re.compile(r"^https?://[^\s]+$", re.IGNORECASE)
 _IPTV_URL_RE = re.compile(r"^(https?|rtmp|rtsp|udp|mms|p2p)://[^\s]+$", re.IGNORECASE)
+# GitHub 的 release-assets 域名只发**签名**下载票据（URL 带 se= 过期时间），
+# 写进套餐当天能用、几天后必然 403。稳定地址是 github.com/…/releases/download/…。
+_EXPIRING_ASSET_RE = re.compile(r"^https?://release-assets\.githubusercontent\.com/", re.IGNORECASE)
 # 请求头里出现换行就是注入：CR/LF 与其余控制字符在入库前一律剔除。
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 MAX_IPTV_CHANNELS = 3000
@@ -698,6 +701,14 @@ def normalize_update(part: dict, warnings: list[str]) -> dict:
             value = _str(downloads.get(abi), "", "update.downloads.%s" % abi, 500)
             if value and not _URL_RE.match(value):
                 raise ConfigError("update.downloads.%s 必须是 http(s) 完整地址" % abi)
+            if value and _EXPIRING_ASSET_RE.match(value):
+                # GitHub 的 release-assets 域名只发临时票据（URL 带 se= 过期时间），
+                # 写进套餐过几天必然 403，终端会表现成「有新版本却下不动」。
+                warnings.append(
+                    "update.downloads.%s 是 GitHub 临时签名地址（release-assets…，会过期），"
+                    "已丢弃；请改填 github.com/…/releases/download/… 或留空" % abi
+                )
+                value = ""
             clean_downloads[abi] = value
     base["downloads"] = clean_downloads
     mirrors = _urls(part.get("mirrorUrls"), "update.mirrorUrls")

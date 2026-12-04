@@ -2728,6 +2728,41 @@ function renderBundles() {
   return state.bundleId ? renderBundleEditor() : renderBundleList();
 }
 
+/** 网盘凭证下发（sections.pan）首次支持的客户端版本。 */
+const PAN_MIN_APP_VERSION = '3.0.67';
+
+/** a < b（只比较数字段，容忍 "3.0.68+69" 这类尾巴）。 */
+function versionLessThan(a, b) {
+  const norm = (value) => String(value || '').split(/[+\-]/)[0]
+    .split('.').map((part) => Number.parseInt(part, 10) || 0);
+  const left = norm(a);
+  const right = norm(b);
+  const size = Math.max(left.length, right.length);
+  for (let i = 0; i < size; i += 1) {
+    const x = left[i] || 0;
+    const y = right[i] || 0;
+    if (x !== y) return x < y;
+  }
+  return false;
+}
+
+/**
+ * 终端版本过低时提示「网盘凭证不会生效」。
+ *
+ * 这不是可选的锦上添花：凭证是宿主进程写进 jar 的 prefs，老版本客户端里
+ * 根本没有这段代码，云端配得再对，电视上也只会得到 jar 的
+ * 「还没有配置 XX Cookie」，排查方向会被彻底带偏。
+ */
+function panVersionHint(version) {
+  if (!version) return '';
+  const accounts = panAccounts().length;
+  if (!accounts) return '';
+  if (!versionLessThan(version, PAN_MIN_APP_VERSION)) return '';
+  return '<br><span class="badge warn" title="网盘凭证写进 jar 的 prefs 需要客户端 '
+    + PAN_MIN_APP_VERSION + ' 及以上；该版本没有这段逻辑，云端的账号不会生效">'
+    + '网盘凭证不生效</span>';
+}
+
 function renderDevices() {
   const visible = state.devices.filter((d) => state.showHiddenDevices || !d.hidden);
   const online = state.devices.filter((d) => d.online && !d.hidden).length;
@@ -2753,7 +2788,7 @@ function renderDevices() {
       + '" placeholder="未命名"></td>'
       + '<td><code>' + esc(d.id) + '</code>' + (d.hidden ? ' <span class="badge off">已移除</span>' : '')
       + (d.comment ? '<br><span class="meta">' + esc(d.comment) + '</span>' : '') + '</td>'
-      + '<td>' + esc(d.appVersion || '—') + '</td>'
+      + '<td>' + esc(d.appVersion || '—') + panVersionHint(d.appVersion) + '</td>'
       + '<td>' + agoText(d.lastSeenAgo) + '<br><span class="meta">' + esc(d.lastSeen || '—') + '</span></td>'
       + '<td>r' + esc(d.revision) + '</td>'
       + '<td>' + (bundleItems().length

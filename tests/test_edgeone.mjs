@@ -3017,6 +3017,24 @@ test('更新源与上传清单：来源可配、按架构直链、清单可上�
     assert.throws(() => normalizeSections({ update: { downloads: [] } }), /downloads/);
     assert.throws(() => normalizeSections({ update: { downloads: { 'arm64-v8a': 'ftp://x' } } }), /downloads/);
 
+    // GitHub 的 release-assets 直链是带 se= 的签名票据，几天后必 403；
+    // 落进套餐只会让终端「检查到新版却下不动」，必须在契约层就丢掉。
+    const [signed, signedWarnings] = normalizeSections({
+      update: {
+        downloads: {
+          'arm64-v8a': 'https://release-assets.githubusercontent.com/github-production-'
+            + 'release-asset/1/2?sp=r&se=2026-11-18T10%3A30%3A28Z&sig=abc',
+        },
+      },
+    });
+    assert.equal(signed.update.downloads['arm64-v8a'], '');
+    assert.ok(signedWarnings.some((item) => item.includes('临时签名')),
+      '丢掉过期直链必须给出可读的原因');
+    const [stable] = normalizeSections({
+      update: { downloads: { 'arm64-v8a': 'https://github.com/o/r/releases/download/v1/a.apk' } },
+    });
+    assert.match(stable.update.downloads['arm64-v8a'], /releases\/download/, '稳定地址要保留');
+
     const [, warnings] = normalizeSections({ update: { source: 'custom' } });
     assert.ok(warnings.some((item) => item.includes('custom')), '自填地址却没填，要给提示');
   });

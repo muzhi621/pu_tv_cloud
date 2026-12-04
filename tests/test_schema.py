@@ -136,6 +136,20 @@ class SchemaTests(unittest.TestCase):
         with self.assertRaises(ConfigError):
             normalize_sections({"update": {"downloads": []}})
 
+    def test_update_downloads_drops_signed_asset_url(self):
+        """GitHub 的 release-assets 直链是带过期时间的临时票据，不能进配置。"""
+        sections, warnings = normalize_sections({"update": {"downloads": {
+            "arm64-v8a": "https://release-assets.githubusercontent.com/github-production-"
+                         "release-asset/1/2?se=2026-11-18T10%3A30%3A28Z&sig=abc",
+        }}})
+        self.assertEqual(sections["update"]["downloads"]["arm64-v8a"], "")
+        self.assertTrue(any("临时签名" in item for item in warnings))
+        # 稳定地址（releases/download/…）必须原样保留
+        stable, _ = normalize_sections({"update": {"downloads": {
+            "arm64-v8a": "https://github.com/o/r/releases/download/v1/a.apk",
+        }}})
+        self.assertIn("releases/download", stable["update"]["downloads"]["arm64-v8a"])
+
     def test_notice_defaults_to_dismissible_and_safe(self):
         sections, _ = normalize_sections({"startup": {"notice": {"enabled": True}}})
         notice = sections["startup"]["notice"]

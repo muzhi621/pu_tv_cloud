@@ -33,6 +33,9 @@ const URL_RE = /^https?:\/\/[^\s]+$/i;
 const IPTV_HEADER_LIMITS = [['userAgent', 500], ['referer', 500], ['cookie', 2000]];
 const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/g;
 const IPTV_URL_RE = /^(https?|rtmp|rtsp|udp|mms|p2p):\/\/[^\s]+$/i;
+// GitHub 的 release-assets 域名只提供**签名**下载票据（URL 带 se= 过期时间），
+// 写进套餐当天能用、几天后必然 403。稳定地址是 github.com/…/releases/download/…。
+const EXPIRING_ASSET_RE = /^https?:\/\/release-assets\.githubusercontent\.com\//i;
 
 /**
  * 把 TVBox 配置里的 `./xxx` / `/xxx` 相对引用按配置地址解析成绝对 URL。
@@ -654,9 +657,18 @@ function normalizeUpdate(part, warnings) {
       throw new ConfigError('update.downloads 必须是对象');
     }
     for (const abi of UPDATE_ABIS) {
-      const value = str(downloads[abi], '', `update.downloads.${abi}`, 500);
+      let value = str(downloads[abi], '', `update.downloads.${abi}`, 500);
       if (value && !URL_RE.test(value)) {
         throw new ConfigError(`update.downloads.${abi} 必须是 http(s) 完整地址`);
+      }
+      if (EXPIRING_ASSET_RE.test(value)) {
+        // 这类地址是 GitHub 签发的**临时**下载票据（URL 里带 se= 过期时间），
+        // 写进套餐当天能下、过几天必然 403，终端表现成「有新版本却下不动」。
+        warnings.push(
+          `update.downloads.${abi} 是 GitHub 临时签名地址（release-assets…，会过期），`
+          + '已丢弃；请改填 github.com/…/releases/download/… 或留空（走 /api/update 资产列表）',
+        );
+        value = '';
       }
       cleanDownloads[abi] = value;
     }
