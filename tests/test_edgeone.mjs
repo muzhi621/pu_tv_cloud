@@ -3547,6 +3547,11 @@ test('网盘账号库：加密存储、脱敏、引用展开与下发链路', as
 
     const revealed = await json(await post({ action: 'reveal' }));
     assert.equal(revealed.accounts[0].entries[0].value, '__pus=abc; __puus=def');
+
+    // 列表要顺带回 Cookie 的字段名：排查「云端有值、终端说没配」时，
+    // 缺哪个字段（例如 __puus）是第一现场，而字段名本身不是凭据。
+    const listed = await json(await list());
+    assert.deepEqual(listed.accounts[0].cookieFields, ['__pus', '__puus']);
   });
 
   await t.test('明文视图 GET ?reveal=1 必须用写令牌', async () => {

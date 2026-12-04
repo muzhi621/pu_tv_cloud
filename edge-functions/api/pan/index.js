@@ -129,6 +129,40 @@ function sessionId() {
   return `ls_${[...bytes].map((b) => b.toString(16).padStart(2, '0')).join('')}`;
 }
 
+/**
+ * Cookie 里出现的字段名（只有名字，不含值）。
+ *
+ * 排查「云端明明有值、终端说没配置」时唯一的抓手：jar 认的未必是我们抓到的
+ * 那几个字段（例如缺 `__puus` 就只能走接口鉴权、走不了网页鉴权），而字段名
+ * 本身不是凭据，可以随脱敏列表一起返回，省掉「把整串 Cookie 发给人看」。
+ */
+function cookieFields(entries) {
+  const list = Array.isArray(entries) ? entries : [];
+  const target = list.find((item) => item && /cookie$/i.test(String(item.key || ''))) || list[0];
+  const value = target ? String(target.value || '') : '';
+  if (!value) return [];
+  const names = [];
+  for (const part of value.split(';')) {
+    const name = part.split('=')[0].trim();
+    if (name && !names.includes(name)) names.push(name);
+  }
+  return names.slice(0, 40);
+}
+
+/** 给脱敏列表补上字段名；解密失败（密钥换过）就只回脱敏视图，不影响列表可用。 */
+async function attachCookieFields(env, library, view) {
+  try {
+    const opened = await openPanLibrary(env, library);
+    const map = new Map((opened.accounts || []).map((account) => [
+      account.id, cookieFields(account.entries),
+    ]));
+    view.accounts = view.accounts.map((account) => ({
+      ...account, cookieFields: map.get(account.id) || [],
+    }));
+  } catch (_) { /* 忽略 */ }
+  return view;
+}
+
 function listView(library) {
   return {
     schemaVersion: library.schemaVersion,
@@ -171,7 +205,7 @@ export async function onRequestGet(context) {
         })) },
       });
     }
-    return send({ env, request, status: 200, body: listView(library) });
+    return send({ env, request, status: 200, body: await attachCookieFields(env, library, listView(library)) });
   });
 }
 

@@ -4343,6 +4343,11 @@ function renderPanLibrary() {
   const rows = accounts.map((account) => {
     const reveal = state.panReveal[account.id];
     const keys = arr(account.entries).map((item) => item.key);
+    const fields = arr(account.cookieFields);
+    // UC 只做手工填 Cookie：从浏览器复制时很容易漏掉 __puus（网页登录票据），
+    // 只剩接口用的 cToken——云端校验能过，jar 走网页接口却判未登录。
+    const missUcAuth = account.provider === 'uc' && fields.length
+      && !fields.includes('__puus');
     const values = reveal
       ? '<tr class="lib-expand-row"><td colspan="5"><div class="pan-reveal"><p class="meta">'
         + esc(account.prefsFile) + '</p><textarea rows="' + Math.min(6, keys.length + 1)
@@ -4357,7 +4362,12 @@ function renderPanLibrary() {
       + '</td>'
       + '<td>' + esc(providerName(account.provider)) + '</td>'
       + '<td><code>' + esc(account.prefsFile) + '</code><br><span class="meta">'
-      + esc(keys.join(' / ')) + '</span></td>'
+      + esc(keys.join(' / ')) + '</span>'
+      + (fields.length
+        ? '<br><span class="meta">Cookie 字段：' + esc(fields.join('、')) + '</span>' : '')
+      + (missUcAuth
+        ? '<br><span class="meta pan-warn">缺 __puus（网页登录票据），jar 可能判定未登录</span>' : '')
+      + '</td>'
       + '<td>' + panStatusBadge(account) + '<br>' + panStatusDetail(account) + '</td>'
       + '<td class="pan-actions">'
       + '<button class="tiny" data-pan="check" data-id="' + esc(account.id) + '">'
