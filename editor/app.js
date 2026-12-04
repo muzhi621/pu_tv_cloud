@@ -4094,8 +4094,19 @@ function panStatusDetail(account) {
   else if (account.status === 'invalid') text = account.statusMessage || 'Cookie 已失效';
   if (account.verifiedAt) text += (text ? ' · ' : '') + '通过于 ' + formatWhen(account.verifiedAt);
   if (!text) text = '尚未测试';
+  // 「云端测试通过」和「终端能用」是两个判定：云端走的是网盘开放接口，
+  // 终端走的是 jar 内部的 key。键名没在真机确认过时，前者过了后者照样报未配置，
+  // 不写出来用户会一直以为「显示有效=已经成功」。
+  const meta = providerMeta(account.provider);
+  const unverifiedKey = !!meta && meta.verified !== true;
+  const title = unverifiedKey
+    ? text + '\n注意：这个网盘的 prefs 键名还没在真机确认过。'
+      + '云端接口通过只代表 Cookie 本身有效；终端仍可能报「还没有配置 … Cookie」，'
+      + '这时要用「手填 ④ 导出凭证」拿到 jar 真正读的键名。'
+    : text;
   const cls = account.status === 'ok' ? '' : (account.status === 'invalid' ? ' err' : '');
-  return '<span class="pan-check' + cls + '" title="' + esc(text) + '">' + esc(text) + '</span>';
+  return '<span class="pan-check' + cls + '" title="' + esc(title) + '">' + esc(text)
+    + (unverifiedKey ? '<b class="pan-keyflag">键名未验证</b>' : '') + '</span>';
 }
 
 function panLoginState(login) {
@@ -4448,6 +4459,13 @@ function panManualGuide(meta) {
 
     + '<details class="pan-guide"><summary>② 键名 —— 那个文件里的「哪一行」</summary>'
     + '<p>一个 xml 里有很多键，这里要填 jar 真正读取的那一条。</p>'
+    + (meta && meta.verified !== true
+      ? '<p class="pan-guide-warn"><b>这个网盘的键名还没在真机确认过。</b>'
+        + '下面的预设值是按 <code>wx_&lt;网盘&gt;_cookie</code> 的规律推测的。'
+        + '云端点「测试」通过只证明 Cookie 本身有效，不代表 jar 会读这个键 —— '
+        + '如果终端报「还没有配置 … Cookie」，请直接在终端登录该网盘一次，'
+        + '再用诊断页「导出网盘凭证」拿到 jar 真正读的键名（见 ④）。</p>'
+      : '')
     + '<ul><li><b>它和浏览器里看到的 Cookie 名不是一回事。</b>'
     + '浏览器里是 <code>__pus</code>、<code>BDUSS</code> 这种；这里要填 jar 内部的键名'
     + (keys ? '（' + esc(providerName2) + ' 预设是 <code>' + esc(keys) + '</code>）' : '')

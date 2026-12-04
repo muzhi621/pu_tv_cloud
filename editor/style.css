@@ -732,6 +732,13 @@ body.login-page #toast { display: none; }
 }
 .pan-guide-title { margin: 0 0 6px; font-weight: 600; font-size: 13px; }
 .pan-guide { font-size: 13px; margin: 4px 0; }
+/* 键名未在真机确认：这条警告要压过普通提示的字重，否则会被当成又一段说明跳过。 */
+.pan-guide-warn {
+  margin: 6px 0 8px; padding: 8px 10px; border-radius: 6px;
+  border-left: 3px solid #d9a300;
+  background: rgba(217, 163, 0, 0.10);
+  color: var(--foreground) !important;
+}
 .pan-guide summary { cursor: pointer; font-weight: 500; padding: 2px 0; }
 .pan-guide p, .pan-guide li { font-size: 12.5px; line-height: 1.6; color: var(--muted-foreground); }
 .pan-guide ul, .pan-guide ol { margin: 4px 0 8px; padding-left: 20px; }
@@ -749,6 +756,13 @@ body.login-page #toast { display: none; }
 /* 网盘账号有效性：状态列里显示结论，失效时红字。 */
 .pan-check { font-size: 12px; color: var(--muted-foreground); word-break: break-all; }
 .pan-check.err { color: var(--destructive, #d92d20); }
+/* 「云端通过但键名没在真机核过」——比失效更隐蔽，单独给个可读标记。 */
+.pan-keyflag {
+  display: inline-block; margin-left: 6px; padding: 0 6px; border-radius: 999px;
+  font-weight: 400; font-size: 11px; line-height: 18px;
+  color: #9a6700; background: rgba(154, 103, 0, 0.12);
+  border: 1px solid rgba(154, 103, 0, 0.35);
+}
 /* 「勾了账号但没开接管」这类自相矛盾的提示，必须比普通 meta 显眼。 */
 .pan-warn { color: var(--destructive, #d92d20); }
 /* 自动测试状态条。 */
