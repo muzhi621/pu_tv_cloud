@@ -1670,6 +1670,10 @@ def _normalize_library_vod(part: Any, warnings: list[str]) -> dict:
                 "addedAt": _str(item.get("addedAt"), now_iso(),
                                 "library.vod.sources.addedAt", 40),
                 "note": _str(item.get("note"), "", "library.vod.sources.note", 200),
+                # 线路自己的默认站点：终端上的「选线路」切到这条线路时就落在这里。
+                # 先原样收下，站点解析完再校验归属（站点可能已被白名单裁掉）。
+                "defaultSiteId": _str(item.get("defaultSiteId"), "",
+                                      "library.vod.sources.defaultSiteId", 96),
             })
 
     raw_sites = raw.get("sites")
@@ -1725,6 +1729,17 @@ def _normalize_library_vod(part: Any, warnings: list[str]) -> dict:
                 "quickSearch": _lenient_int(item.get("quickSearch"), 0, 0, 2),
                 "note": _str(item.get("note"), "", "library.vod.sites.note", 200),
             })
+    # 线路默认站点：必须是这条线路自己的站点。留一个悬空引用的话，终端
+    # 切到该线路会去开一个不存在的站点，表现成整条线路空白。
+    per_source_sites: dict[str, set[str]] = {}
+    for site in out["sites"]:
+        per_source_sites.setdefault(site["sourceId"], set()).add(site["id"])
+    for src in out["sources"]:
+        want = src.get("defaultSiteId") or ""
+        if want and want not in per_source_sites.get(src["id"], set()):
+            warnings.append("library.vod.sources.defaultSiteId: 站点 %s 不属于源 %s，已忽略"
+                            % (want, src["id"]))
+            src["defaultSiteId"] = ""
     # 库级默认站点：设备/套餐没单独指定时用它。只接受落在最终站点列表里的 id，
     # 否则留一个悬空引用，终端打开影音会去开一个不存在的站点。
     wanted_default = _str(raw.get("defaultSiteId"), "", "library.vod.defaultSiteId", 96)

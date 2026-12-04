@@ -2319,6 +2319,37 @@ test('TVBox 源与站点：库字段、按源展开、白名单与锁定隔离',
     assert.ok(warnings.some((item) => item.includes('library.vod.defaultSiteId')));
   });
 
+  await t.test('每条线路的默认站点：随源保存、随源下发、不属于该源则清空', () => {
+    const [library, warnings] = normalizeLibrary({
+      vod: {
+        sources: [
+          { id: SOURCE_A, name: '源A', url: 'https://a.example.com/config.json', defaultSiteId: `${SOURCE_A}:a2` },
+          { id: SOURCE_B, name: '源B', url: 'https://b.example.com/config.json', defaultSiteId: `${SOURCE_A}:a1` },
+        ],
+        sites: [
+          { sourceId: SOURCE_A, key: 'a1', name: 'A1', api: 'csp_A1' },
+          { sourceId: SOURCE_A, key: 'a2', name: 'A2', api: 'csp_A2' },
+          { sourceId: SOURCE_B, key: 'b1', name: 'B1', api: 'csp_B1' },
+        ],
+      },
+    });
+    assert.equal(library.vod.sources[0].defaultSiteId, `${SOURCE_A}:a2`, '线路默认站点要能存下来');
+    assert.equal(library.vod.sources[1].defaultSiteId, '', '指向别的线路的站点必须清空');
+    assert.ok(warnings.some((item) => item.includes('library.vod.sources.defaultSiteId')));
+
+    const [sections] = normalizeSections({ vod: { managed: true, sourceIds: [SOURCE_A, SOURCE_B] } });
+    const out = expandVodSites(sections, library);
+    assert.equal(out.vod.sources[0].defaultSiteId, `${SOURCE_A}:a2`, '线路默认站点要随源下发');
+    assert.equal(out.vod.sources[1].defaultSiteId, '');
+
+    // 白名单把 a2 裁掉 → 这条线路的默认也要跟着空：
+    // 否则终端切到该线路会去开一个根本不下发的站点。
+    const [narrowed] = normalizeSections({
+      vod: { managed: true, sourceIds: [SOURCE_A], siteIds: [`${SOURCE_A}:a1`] },
+    });
+    assert.equal(expandVodSites(narrowed, library).vod.sources[0].defaultSiteId, '');
+  });
+
   await t.test('多源同时选中：站点合并、源按引用顺序', () => {    const library = buildLibrary();
     const [sections] = normalizeSections({
       vod: { managed: true, sourceIds: [SOURCE_B, SOURCE_A] },

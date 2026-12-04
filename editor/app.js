@@ -1918,7 +1918,7 @@ function renderVodLibrary() {
       + '">删除</button></td></tr>'
       + (open
         ? '<tr class="lib-expand-row"><td colspan="7">'
-          + vodSiteBlock(src, own, defaultSiteId) + '</td></tr>'
+          + vodSiteBlock(src, own) + '</td></tr>'
         : '');
   }).join('');
 
@@ -1983,16 +1983,24 @@ function renderVodLibrary() {
  * 站点不再单独成节——同一个 TVBox 配置导入两次（不同订阅）时，站点表按源
  * 分块才看得清「这批站点属于哪个源」，也避免整库几百条站点摊在同一屏。
  */
-function vodSiteBlock(src, own, defaultSiteId) {
+function vodSiteBlock(src, own) {
+  // 线路默认站点：终端「选线路」切到这条线路时落在这里；空 = 该线路第一个站点。
+  const srcDefault = String(src.defaultSiteId || '');
+  const srcDefaultHit = own.find((site) => site.id === srcDefault);
   const head = '<div class="lib-source-head"><strong>' + esc(src.name || src.id) + '</strong>'
     + '<span class="meta">' + own.length + ' 个站点</span>'
+    + (own.length
+      ? '<span class="meta">线路默认：'
+        + esc(srcDefaultHit ? (srcDefaultHit.name || srcDefaultHit.key) : '（未设，用第一个站点）')
+        + '</span>'
+      : '')
     + '<code class="lib-site-api">' + esc(src.url || '') + '</code></div>';
   if (!own.length) {
     return head + '<p class="muted">这个源还没有云端站点'
       + (src.mode === 'url' ? '（终端直连模式，由终端自己解析配置）' : '') + '。</p>';
   }
   const rows = own.map((site) => {
-    const isDefault = defaultSiteId === site.id;
+    const isDefault = srcDefault === site.id;
     return '<div class="lib-site-row"><code>' + esc(site.key) + '</code>'
       + '<span class="lib-site-name">' + esc(site.name || site.key) + '</span>'
       + '<code class="lib-site-api" title="' + esc(site.api || '') + '">' + esc(site.api || '')
@@ -2003,7 +2011,7 @@ function vodSiteBlock(src, own, defaultSiteId) {
       + '" value="' + esc(site.note || '') + '" placeholder="备注">'
       + '<button class="tiny' + (isDefault ? ' primary' : '') + '" data-lib="set-default-site"'
       + ' data-id="' + esc(site.id) + '" title="'
-      + (isDefault ? '再点一次取消默认站点' : '打开影音时默认选中这个站点') + '">'
+      + (isDefault ? '再点一次取消这条线路的默认站点' : '切到这条线路时默认选中这个站点') + '">'
       + (isDefault ? '默认站点' : '设为默认') + '</button></div>';
   }).join('');
   return head + '<div class="lib-scroll">' + rows + '</div>';
@@ -3319,24 +3327,39 @@ function deleteVodSource(id) {
  * 再点一次同一个站点就是取消（回到「按源顺序第一个」），不需要额外的清除按钮；
  * 只是本地改动，点「保存资源库」后才写云端、终端下次同步才生效。
  */
+/**
+ * 站点行的「设为默认」。
+ *
+ * 写两层：
+ *  1. `sources[i].defaultSiteId` —— **这条线路自己的默认站点**。终端「选线路」
+ *     切过来就落在这里；没有它就退回该线路第一个站点。
+ *  2. `library.vod.defaultSiteId` —— 全局总入口，决定「打开影音先进哪条线路」。
+ *     总是跟随最后一次设置：给 B 线路设默认，总入口就变成 B，A 的线路默认
+ *     仍然保留（下次切回 A 还是落 A 那个站点）。
+ */
 function setVodDefaultSite(siteId) {
   const vod = state.library && state.library.vod;
   if (!vod) return;
   const sites = arr(vod.sites);
   const site = sites.find((item) => item.id === siteId);
   if (!site) { message('找不到这个站点，请重新加载资源库。', 'err'); return; }
-  const current = String(vod.defaultSiteId || '');
+  const source = arr(vod.sources).find((item) => item.id === site.sourceId);
+  const current = String((source && source.defaultSiteId) || '');
   if (current === siteId) {
-    vod.defaultSiteId = '';
+    if (source) source.defaultSiteId = '';
+    if (String(vod.defaultSiteId || '') === siteId) vod.defaultSiteId = '';
     markLibraryDirty();
     render();
-    message('已取消默认站点，终端会按源顺序用第一个站点。', 'ok');
+    message('已取消这条线路的默认站点，切到它时按站点顺序用第一个。', 'ok');
     return;
   }
+  if (source) source.defaultSiteId = siteId;
   vod.defaultSiteId = siteId;
   markLibraryDirty();
   render();
-  message('已把「' + (site.name || site.key) + '」设为默认站点，保存资源库后终端同步生效。', 'ok');
+  message('已把「' + (site.name || site.key) + '」设为'
+    + (source ? '「' + (source.name || source.id) + '」' : '')
+    + '的默认站点，保存资源库后终端同步生效。', 'ok');
 }
 
 /* ---- TVBox 配置解析 ---- */

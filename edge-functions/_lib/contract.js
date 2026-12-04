@@ -1453,6 +1453,13 @@ export function expandVodSites(sections, library = null) {
     });
     if (sites.length >= MAX_VOD_SITES) break;
   }
+  // 每条线路的默认站点：客户端「选线路」切换后要落的站点。
+  // 只在站点确实下发时才带——白名单裁剪后可能整条线路只剩别的站点。
+  const deliveredSites = new Map();
+  for (const site of sites) {
+    if (!deliveredSites.has(site.sourceId)) deliveredSites.set(site.sourceId, new Set());
+    deliveredSites.get(site.sourceId).add(site.id);
+  }
   out.vod.sources = picked.map((item) => ({
     id: item.id,
     name: item.name,
@@ -1462,6 +1469,9 @@ export function expandVodSites(sections, library = null) {
     jar: item.jar || '',
     spiderMd5: item.spiderMd5 || '',
     spiderFlavor: vodFlavor(item.spiderFlavor),
+    defaultSiteId: (deliveredSites.get(item.id) || new Set()).has(item.defaultSiteId || '')
+      ? item.defaultSiteId
+      : '',
   }));
   out.vod.sites = sites;
   out.vod.defaultSiteId = pickVodDefaultSiteId(vod.defaultSiteId, sites, libDefault);
@@ -1851,6 +1861,9 @@ function normalizeLibraryVod(part, warnings) {
         siteCount: lenientInt(item.siteCount, 0, 0, MAX_VOD_SITES),
         addedAt: str(item.addedAt, nowIso(), 'library.vod.sources.addedAt', 40),
         note: str(item.note, '', 'library.vod.sources.note', 200),
+        // 线路自己的默认站点：终端「选线路」切到这条线路时落在这里。
+        // 归属校验放在站点解析之后（站点可能被上限截断）。
+        defaultSiteId: str(item.defaultSiteId, '', 'library.vod.sources.defaultSiteId', 96),
       });
     }
   }
@@ -1920,6 +1933,21 @@ function normalizeLibraryVod(part, warnings) {
         quickSearch: lenientInt(item.quickSearch, 0, 0, 2),
         note: str(item.note, '', `library.vod.sites[${id}].note`, 200),
       });
+    }
+  }
+  // 线路默认站点：必须是这条线路自己的站点。悬空引用会让终端切到该线路时
+  // 去开一个不存在的站点，表现成整条线路空白。
+  const sitesBySource = new Map();
+  for (const site of out.sites) {
+    if (!sitesBySource.has(site.sourceId)) sitesBySource.set(site.sourceId, new Set());
+    sitesBySource.get(site.sourceId).add(site.id);
+  }
+  for (const source of out.sources) {
+    const wanted = source.defaultSiteId;
+    if (!wanted) continue;
+    if (!(sitesBySource.get(source.id) || new Set()).has(wanted)) {
+      warnings.push(`library.vod.sources.defaultSiteId: 站点 ${wanted} 不属于源 ${source.id}，已忽略`);
+      source.defaultSiteId = '';
     }
   }
   // 库级默认站点：编辑器里「设为默认」的站点，随库一起保存。
