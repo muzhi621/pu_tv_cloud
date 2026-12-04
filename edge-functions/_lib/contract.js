@@ -1498,36 +1498,41 @@ export const PAN_JAR_PREFS_FILE = 'NewWexFnw_preferences.xml';
 const PAN_JAR_SELF_MANAGED = new Set(['quark']);
 
 /**
- * 云端 provider id → jar 内部用的网盘代号。
+ * 云端 provider id → jar 内部用的网盘代号（可多个）。
  *
- * 真机 prefs 里 UC 那一组是 `wex_ucpan_device_id`(32 字) / `wex_ucpan_token`(670 字)，
- * 即 jar 把 UC 叫 `ucpan`；我们按 provider id `uc` 写 `wex_uc_cookie`，
- * jar 一个键都不读 —— 这正是「wex_uc_cookie 1985 字躺在 prefs 里、终端仍报
- * 还没有配置 UC Cookie」的原因。别的网盘目前 id 与 jar 代号一致，只映射已知差异。
+ * 真机 prefs 里 UC 那一组叫 `wex_ucpan_device_id`(32 字) / `wex_ucpan_token`(670 字)，
+ * 即 jar 把 UC 叫 `ucpan`；但它抛的日志标签是 `[uc][auth]`，模块名也可能是 `uc`。
+ * 黑盒 jar 无法静态确认，所以两套都写：多一个无人读的键完全无害，
+ * 押错一个就再白跑一轮。
  */
-const PAN_JAR_ID_ALIAS = { uc: 'ucpan' };
+const PAN_JAR_ID_ALIAS = { uc: ['ucpan', 'uc'] };
 
-/** 云端 id 换成 jar 认的代号；没有映射就原样用。 */
-function jarIdOf(id) {
-  return PAN_JAR_ID_ALIAS[id] || id;
+/** 云端 id 换成 jar 认的代号列表。 */
+function jarIdsOf(id) {
+  return PAN_JAR_ID_ALIAS[id] || [id];
 }
 
 /** `wx_uc_cookie` → `wex_ucpan_cookie` + `pan_credential_ucpan`：补齐 jar 读取的键。 */
 function mirrorJarKeys(entries) {
   const list = [];
-  const marked = new Set();
+  const seenKey = new Set();
+  const push = (key, value) => {
+    // 同一批里可能既来自 wx_uc_cookie 又来自已镜像过的 wex_ucpan_cookie，去重免得
+    // 同一键写两遍（客户端顺序写，最后一次赢，效果一样但会白白占条目上限）。
+    if (seenKey.has(key)) return;
+    seenKey.add(key);
+    list.push({ key, value });
+  };
   for (const entry of entries) {
     // 账号库里 UC 预设已改成 wex_ 开头，也要能命中，否则镜像整条不触发。
     const hit = /^we?x_([a-z0-9]+)_cookie$/.exec(String(entry.key || ''));
     if (!hit || PAN_JAR_SELF_MANAGED.has(hit[1])) continue;
-    const id = jarIdOf(hit[1]);
-    list.push({ key: `wex_${id}_cookie`, value: entry.value });
-    // `pan_credential_<网盘>` 是「这个网盘已配置」的凭据记录：真机里 quark 那条是
-    // 13 字的 {"a":"quark"}。只写 cookie 不写它，auth() 会在读 Cookie 之前就判定
-    // 「还没有配置」，表现成「文件里明明有 wex_uc_cookie，终端还说没配 UC」。
-    if (!marked.has(id)) {
-      marked.add(id);
-      list.push({ key: `pan_credential_${id}`, value: `{"a":"${id}"}` });
+    for (const id of jarIdsOf(hit[1])) {
+      push(`wex_${id}_cookie`, entry.value);
+      // `pan_credential_<网盘>` 是「这个网盘已配置」的凭据记录：真机里 quark 那条是
+      // 13 字的 {"a":"quark"}。只写 cookie 不写它，auth() 会在读 Cookie 之前就判定
+      // 「还没有配置」，表现成「文件里明明有 wex_uc_cookie，终端还说没配 UC」。
+      push(`pan_credential_${id}`, `{"a":"${id}"}`);
     }
   }
   return list;

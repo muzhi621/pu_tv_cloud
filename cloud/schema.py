@@ -1380,9 +1380,10 @@ PAN_JAR_PREFS_FILE = "NewWexFnw_preferences.xml"
 # 镜像过去可能把它手里更长的值降级，因此不覆盖。
 PAN_JAR_SELF_MANAGED = {"quark"}
 PAN_JAR_KEY_RE = re.compile(r"^we?x_([a-z0-9]+)_cookie$")
-# 云端 provider id → jar 内部代号。真机 prefs 里 UC 那组是 wex_ucpan_device_id /
-# wex_ucpan_token，jar 把 UC 叫 ucpan；按 id 写 wex_uc_cookie 它一个键都不读。
-PAN_JAR_ID_ALIAS = {"uc": "ucpan"}
+# 云端 provider id → jar 内部代号（可多个）。真机 prefs 里 UC 那组是
+# wex_ucpan_device_id / wex_ucpan_token，jar 把它叫 ucpan；但日志标签是 [uc]，
+# 模块名也可能是 uc。黑盒无法确认，两套都写（多余键无害）。
+PAN_JAR_ID_ALIAS = {"uc": ["ucpan", "uc"]}
 
 
 def expand_pan(sections: dict, pan_library: dict | None = None) -> dict:
@@ -1429,25 +1430,26 @@ def expand_pan(sections: dict, pan_library: dict | None = None) -> dict:
     targets = [{"prefsFile": name, "entries": items} for name, items in by_file.items()]
     # 镜像一份到 jar 真正读的 prefs 文件：云端历史配置写 `wx_` 前缀，jar 读 `wex_`。
     mirrored: list[dict] = []
-    marked: set[str] = set()
+    mirrored_keys: set[str] = set()
     for target in targets:
         for item in target["entries"]:
             hit = PAN_JAR_KEY_RE.match(item["key"])
             if not hit or hit.group(1) in PAN_JAR_SELF_MANAGED:
                 continue
-            pan_id = PAN_JAR_ID_ALIAS.get(hit.group(1), hit.group(1))
-            mirrored.append({
-                "key": "wex_%s_cookie" % pan_id,
-                "value": item["value"],
-            })
-            # pan_credential_<网盘> 是「已配置」的凭据记录（quark 那条是
-            # {"a":"quark"}）。少了它，auth() 在读 Cookie 之前就判定没配置。
-            if pan_id not in marked:
-                marked.add(pan_id)
-                mirrored.append({
-                    "key": "pan_credential_%s" % pan_id,
-                    "value": '{"a":"%s"}' % pan_id,
-                })
+            for pan_id in PAN_JAR_ID_ALIAS.get(hit.group(1), [hit.group(1)]):
+                cookie_key = "wex_%s_cookie" % pan_id
+                if cookie_key not in mirrored_keys:
+                    mirrored_keys.add(cookie_key)
+                    mirrored.append({"key": cookie_key, "value": item["value"]})
+                # pan_credential_<网盘> 是「已配置」的凭据记录（quark 那条是
+                # {"a":"quark"}）。少了它，auth() 在读 Cookie 之前就判定没配置。
+                cred_key = "pan_credential_%s" % pan_id
+                if cred_key not in mirrored_keys:
+                    mirrored_keys.add(cred_key)
+                    mirrored.append({
+                        "key": cred_key,
+                        "value": '{"a":"%s"}' % pan_id,
+                    })
     if mirrored:
         add_target(PAN_JAR_PREFS_FILE, mirrored)
         targets = [{"prefsFile": name, "entries": items}

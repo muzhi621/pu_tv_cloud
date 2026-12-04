@@ -3666,12 +3666,13 @@ test('网盘账号库：加密存储、脱敏、引用展开与下发链路', as
     const jar = expanded.pan.targets.find((item) => item.prefsFile === 'NewWexFnw_preferences.xml');
     assert.ok(jar, '必须额外下发 jar 自己的 prefs 文件');
     assert.deepEqual(jar.entries.map((item) => item.key),
-      ['wex_ucpan_cookie', 'pan_credential_ucpan'],
-      '只镜像非 jar 自管的网盘；夸克由 jar 自己登录维护，不覆盖它更长的 Cookie');
+      ['wex_ucpan_cookie', 'pan_credential_ucpan', 'wex_uc_cookie', 'pan_credential_uc'],
+      'UC 的 jar 代号与 provider id 都写一份；夸克由 jar 自己登录维护，不覆盖');
     assert.equal(jar.entries[0].value, 'cToken=abc; __puus=def');
     // 只写 cookie 不写凭据记录时，auth() 会在读 Cookie 之前就判「还没有配置」。
     // 值里的代号必须是 jar 那个（ucpan），不是云端 provider id，否则记录对不上。
     assert.equal(jar.entries[1].value, '{"a":"ucpan"}');
+    assert.equal(jar.entries[3].value, '{"a":"uc"}', '两套编号各留一条凭据记录');
     // 原目标保留：老客户端仍按第一个目标写，新终端多写一份正确的。
     assert.ok(expanded.pan.targets.some((item) => item.prefsFile === 'NewWxovFw_preferences.xml'));
     assert.equal(expanded.pan.prefsFile, 'NewWxovFw_preferences.xml',
