@@ -50,14 +50,16 @@ export const PAN_PROVIDERS = [
     // jar 真正读的是它自己命名的 prefs 文件，键名带 `wex_` 前缀（真机 prefs 里
     // wex_quark_cookie / wex_guazi_token / pan_credential_quark 都是这个规律）。
     prefsFile: 'NewWexFnw_preferences.xml',
-    keys: ['wex_uc_cookie'],
+    keys: ['wex_ucpan_cookie'],
     loginUrl: 'https://drive.uc.cn',
     cookieNames: '__pus / __puus',
+    jarId: 'ucpan',
     // verified 不写 = 键名按 jar 自己的 wex_ 前缀对齐，但仍未拿到「终端认了」的
     // 回执；下一个实测（播 UC 不报错）就能标 true。
     hint: '网页登录 drive.uc.cn 后复制完整 Cookie（要含 __pus 与 __puus）。'
-      + '落点是 jar 自己的 prefs 文件 NewWexFnw_preferences，键名 wex_uc_cookie；'
-      + '老配置里的 wx_uc_cookie 会在下发时自动镜像成该键，无需手改。',
+      + '落点是 jar 自己的 prefs 文件 NewWexFnw_preferences，键名前缀是 wex_ucpan_'
+      + '（jar 把 UC 叫 ucpan，真机里有 wex_ucpan_token / wex_ucpan_device_id）；'
+      + '老配置里的 wx_uc_cookie 会在下发时自动镜像成 wex_ucpan_cookie，无需手改。',
   },
   {
     id: '115',

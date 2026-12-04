@@ -790,13 +790,18 @@ GitHub，终端只请求自己的域名（和拉配置同一个域名，一定�
 
   ```json
   { "prefsFile": "NewWexFnw_preferences.xml",
-    "entries": [{ "key": "wex_uc_cookie", "value": "…" },
-                { "key": "pan_credential_uc", "value": "{\"a\":\"uc\"}" }] }
+    "entries": [{ "key": "wex_ucpan_cookie", "value": "…" },
+                { "key": "pan_credential_ucpan", "value": "{\"a\":\"ucpan\"}" }] }
   ```
 
   `pan_credential_<网盘>` 是「该网盘已配置」的凭据记录（真机里 quark 那条是 13 字的
   `{"a":"quark"}`）。只有 cookie 没有这条记录时，jar 的 `auth()` 会在读 Cookie 之前
   就判定「还没有配置」。
+
+- **网盘代号可能与 provider id 不同**：jar 内部把 UC 叫 `ucpan`（真机有
+  `wex_ucpan_device_id` 32 字、`wex_ucpan_token` 670 字），所以镜像时用
+  `PAN_JAR_ID_ALIAS = { uc: 'ucpan' }` 换算，写的是 `wex_ucpan_cookie`。按 `wex_uc_cookie`
+  写进去 jar 一个键都不读，表现为「云端已配、终端仍报还没有配置 UC Cookie」。
 
   夸克除外：jar 会自己登录夸克并回写完整 Cookie，云端那份往往只有 `__pus` 半截，
   覆盖过去会把更长的值降级，所以维持 jar 自管。镜像目标排在最后，老客户端不受影响。

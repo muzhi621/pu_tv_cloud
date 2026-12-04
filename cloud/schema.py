@@ -1379,7 +1379,10 @@ PAN_JAR_PREFS_FILE = "NewWexFnw_preferences.xml"
 # jar 会自己登录并回写完整 Cookie 的网盘：云端那份往往只有 __pus 半截，
 # 镜像过去可能把它手里更长的值降级，因此不覆盖。
 PAN_JAR_SELF_MANAGED = {"quark"}
-PAN_JAR_KEY_RE = re.compile(r"^wx_([a-z0-9]+)_cookie$")
+PAN_JAR_KEY_RE = re.compile(r"^we?x_([a-z0-9]+)_cookie$")
+# 云端 provider id → jar 内部代号。真机 prefs 里 UC 那组是 wex_ucpan_device_id /
+# wex_ucpan_token，jar 把 UC 叫 ucpan；按 id 写 wex_uc_cookie 它一个键都不读。
+PAN_JAR_ID_ALIAS = {"uc": "ucpan"}
 
 
 def expand_pan(sections: dict, pan_library: dict | None = None) -> dict:
@@ -1432,7 +1435,7 @@ def expand_pan(sections: dict, pan_library: dict | None = None) -> dict:
             hit = PAN_JAR_KEY_RE.match(item["key"])
             if not hit or hit.group(1) in PAN_JAR_SELF_MANAGED:
                 continue
-            pan_id = hit.group(1)
+            pan_id = PAN_JAR_ID_ALIAS.get(hit.group(1), hit.group(1))
             mirrored.append({
                 "key": "wex_%s_cookie" % pan_id,
                 "value": item["value"],

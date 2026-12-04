@@ -4523,7 +4523,7 @@ function panManualForm(form, meta) {
     + '" placeholder="NewWexFnw_preferences.xml"></label>'
     + '<label class="df-field"><span>键名（多个用逗号分隔，同一份值会写进每个键）</span>'
     + '<input type="text" data-pan-input="keys" value="' + esc(form.keys)
-    + '" placeholder="wex_uc_cookie"></label>'
+    + '" placeholder="wex_ucpan_cookie"></label>'
     + '<label class="df-field"><span>Cookie / 凭证值（也可以直接粘终端导出的 JSON）</span>'
     + '<textarea rows="4" data-pan-input="cookie" style="font-family:monospace"'
     + ' placeholder="__pus=...; __puus=...">' + esc(form.cookie) + '</textarea></label>'
