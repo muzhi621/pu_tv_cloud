@@ -1480,6 +1480,34 @@ export function expandVodSites(sections, library = null) {
  * 同时回填 prefsFile/entries = 第一个目标：v3.0.67 及更早的客户端只认这两个字段，
  * 这样新老终端能共用同一份配置（老终端只拿到第一个网盘，属可接受的降级）。
  */
+/**
+ * 加固 jar 自己用的 prefs 文件：文件名和键名都带 `wex_` 前缀。
+ *
+ * 真机 shared_prefs 诊断实测该文件里有 `wex_quark_cookie`(415 字)、
+ * `wex_guazi_token`、`wex_quark_device_key`、`pan_credential_quark` 等，
+ * 全部是 jar 自己登录后写进去的。云端过去按「NewWxovFw_preferences +
+ * wx_<网盘>_cookie」下发——那个文件其实是我们自己写出来的，jar 一个键都不读，
+ * 于是「云端显示已配置、终端仍报还没有配置 UC Cookie」。
+ */
+export const PAN_JAR_PREFS_FILE = 'NewWexFnw_preferences.xml';
+
+/**
+ * jar 会自己登录并回写完整 Cookie 的网盘：云端那份往往只有 `__pus` 半截，
+ * 镜像过去反而可能把它手里更长的值降级，因此不覆盖（这些网盘维持 jar 自管）。
+ */
+const PAN_JAR_SELF_MANAGED = new Set(['quark']);
+
+/** `wx_uc_cookie` → `wex_uc_cookie`：同一份值补齐 jar 真正读取的键名。 */
+function mirrorJarKeys(entries) {
+  const list = [];
+  for (const entry of entries) {
+    const hit = /^wx_([a-z0-9]+)_cookie$/.exec(String(entry.key || ''));
+    if (!hit || PAN_JAR_SELF_MANAGED.has(hit[1])) continue;
+    list.push({ key: `wex_${hit[1]}_cookie`, value: entry.value });
+  }
+  return list;
+}
+
 export function expandPan(sections, panLibrary = null) {
   const pan = sections && sections.pan;
   if (!pan) return sections;
@@ -1511,7 +1539,16 @@ export function expandPan(sections, panLibrary = null) {
     addTarget(account.prefsFile, account.entries);
   }
 
-  const targets = [...byFile].map(([prefsFile, entries]) => ({ prefsFile, entries }));
+  let targets = [...byFile].map(([prefsFile, entries]) => ({ prefsFile, entries }));
+  // 再镜像一份到 jar 真正读的 prefs 文件：云端历史配置写的是 `wx_` 前缀，
+  // jar 读 `wex_`，键名不对等于没配。镜像放在最后，老客户端仍只拿第一个目标，
+  // 只有支持多目标的新终端才会写到 jar 文件里。
+  const mirrored = [];
+  for (const target of targets) mirrored.push(...mirrorJarKeys(target.entries));
+  if (mirrored.length) {
+    addTarget(PAN_JAR_PREFS_FILE, mirrored);
+    targets = [...byFile].map(([prefsFile, entries]) => ({ prefsFile, entries }));
+  }
   out.pan.targets = targets;
   // 展开出凭证就一定要下发：`managed` 历史上是与「勾账号」并列的独立开关，
   // 用户常只勾账号、忘了勾它，终端读到 managed=false 就整节跳过——表现成

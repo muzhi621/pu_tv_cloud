@@ -1370,6 +1370,18 @@ def expand_iptv_channels(sections: dict, library: dict | None = None) -> dict:
     return result
 
 
+# 加固 jar 自己用的 prefs 文件：文件名和键名都带 `wex_` 前缀（真机诊断实测
+# `NewWexFnw_preferences.xml` 里有 wex_quark_cookie / wex_guazi_token /
+# pan_credential_quark，全部是 jar 自己登录后写入的）。云端历史配置按
+# 「NewWxovFw_preferences + wx_<网盘>_cookie」下发，那个文件是我们自己写出来的，
+# jar 一个键都不读——「云端显示已配置、终端仍说还没配置」的真因。
+PAN_JAR_PREFS_FILE = "NewWexFnw_preferences.xml"
+# jar 会自己登录并回写完整 Cookie 的网盘：云端那份往往只有 __pus 半截，
+# 镜像过去可能把它手里更长的值降级，因此不覆盖。
+PAN_JAR_SELF_MANAGED = {"quark"}
+PAN_JAR_KEY_RE = re.compile(r"^wx_([a-z0-9]+)_cookie$")
+
+
 def expand_pan(sections: dict, pan_library: dict | None = None) -> dict:
     """网盘凭证展开：把 accountIds 解析成「prefs 文件 → 键值对」。
 
@@ -1412,6 +1424,21 @@ def expand_pan(sections: dict, pan_library: dict | None = None) -> dict:
             add_target(account.get("prefsFile"), account.get("entries"))
 
     targets = [{"prefsFile": name, "entries": items} for name, items in by_file.items()]
+    # 镜像一份到 jar 真正读的 prefs 文件：云端历史配置写 `wx_` 前缀，jar 读 `wex_`。
+    mirrored: list[dict] = []
+    for target in targets:
+        for item in target["entries"]:
+            hit = PAN_JAR_KEY_RE.match(item["key"])
+            if not hit or hit.group(1) in PAN_JAR_SELF_MANAGED:
+                continue
+            mirrored.append({
+                "key": "wex_%s_cookie" % hit.group(1),
+                "value": item["value"],
+            })
+    if mirrored:
+        add_target(PAN_JAR_PREFS_FILE, mirrored)
+        targets = [{"prefsFile": name, "entries": items}
+                   for name, items in by_file.items()]
     pan_out = out["pan"]
     pan_out["targets"] = targets
     # 有凭证就必须下发：`managed` 曾是独立开关，用户只勾账号没勾它时终端会整节

@@ -47,18 +47,17 @@ export const PAN_PROVIDERS = [
     id: 'uc',
     name: 'UC 网盘',
     qr: false,
-    prefsFile: 'NewWxovFw_preferences.xml',
-    keys: ['wx_uc_cookie'],
+    // jar 真正读的是它自己命名的 prefs 文件，键名带 `wex_` 前缀（真机 prefs 里
+    // wex_quark_cookie / wex_guazi_token / pan_credential_quark 都是这个规律）。
+    prefsFile: 'NewWexFnw_preferences.xml',
+    keys: ['wex_uc_cookie'],
     loginUrl: 'https://drive.uc.cn',
     cookieNames: '__pus / __puus',
-    // verified 不写 = 键名只是按 wx_<provider>_cookie 规律推测，没在真机 shared_prefs 里核过。
-    // UC 与夸克同源但不等于同键：夸克能播是因为 jar 自己登录过它（prefs 里那套
-    // wx_quark_ck / wx_quark_token / pan_credential_quark 都是 jar 回写的），
-    // 而云端下发的 wx_uc_cookie 目前实测不被 jar 采纳，终端仍报「还没有配置 UC Cookie」。
-    hint: '网页登录 drive.uc.cn 后复制 Cookie。'
-      + '键名 wx_uc_cookie 是按命名规律推测的、还没在真机核过：'
-      + '若终端报「还没有配置 UC Cookie」，说明 jar 读的不是这个键，'
-      + '请先在终端用 jar 自己的入口登录一次 UC，再用诊断页「导出网盘凭证」拿真实键名。',
+    // verified 不写 = 键名按 jar 自己的 wex_ 前缀对齐，但仍未拿到「终端认了」的
+    // 回执；下一个实测（播 UC 不报错）就能标 true。
+    hint: '网页登录 drive.uc.cn 后复制完整 Cookie（要含 __pus 与 __puus）。'
+      + '落点是 jar 自己的 prefs 文件 NewWexFnw_preferences，键名 wex_uc_cookie；'
+      + '老配置里的 wx_uc_cookie 会在下发时自动镜像成该键，无需手改。',
   },
   {
     id: '115',

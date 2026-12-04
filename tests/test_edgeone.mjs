@@ -3640,6 +3640,40 @@ test('网盘账号库：加密存储、脱敏、引用展开与下发链路', as
     assert.equal(fixed.pan.targets.length, 1);
   });
 
+  await t.test('expandPan：非夸克凭证镜像成 jar 的 wex_ 键与 prefs 文件', () => {
+    // 真机 prefs 实测：jar 自己的文件 NewWexFnw_preferences.xml 里键名带 wex_ 前缀
+    // （wex_quark_cookie / wex_guazi_token / pan_credential_quark）。云端历史配置
+    // 写的是 NewWxovFw_preferences.xml + wx_<网盘>_cookie，jar 一个键都不读，
+    // 表现为「云端显示已配置、终端仍报还没有配置 UC Cookie」。
+    const library = {
+      accounts: [
+        {
+          id: 'pn_0000ac01',
+          prefsFile: 'NewWxovFw_preferences.xml',
+          entries: [{ key: 'wx_uc_cookie', value: 'cToken=abc; __puus=def' }],
+        },
+        {
+          id: 'pn_0000bc01',
+          prefsFile: 'NewWxovFw_preferences.xml',
+          entries: [{ key: 'wx_quark_cookie', value: '__pus=xyz' }],
+        },
+      ],
+    };
+    const [sections] = normalizeSections({
+      pan: { managed: true, accountIds: ['pn_0000ac01', 'pn_0000bc01'] },
+    });
+    const expanded = expandPan(sections, library);
+    const jar = expanded.pan.targets.find((item) => item.prefsFile === 'NewWexFnw_preferences.xml');
+    assert.ok(jar, '必须额外下发 jar 自己的 prefs 文件');
+    assert.deepEqual(jar.entries.map((item) => item.key), ['wex_uc_cookie'],
+      '只镜像非 jar 自管的网盘，夸克由 jar 自己登录维护，不覆盖它更长的 Cookie');
+    assert.equal(jar.entries[0].value, 'cToken=abc; __puus=def');
+    // 原目标保留：老客户端仍按第一个目标写，新终端多写一份正确的。
+    assert.ok(expanded.pan.targets.some((item) => item.prefsFile === 'NewWxovFw_preferences.xml'));
+    assert.equal(expanded.pan.prefsFile, 'NewWxovFw_preferences.xml',
+      '兼容字段仍指向第一个目标，不能让老客户端突然改文件');
+  });
+
   await t.test('GET /api/config 把账号库里的 Cookie 展开进设备文档', async () => {
     const deviceId = 'pan-device-1';
     const readHeaders = { Authorization: 'Bearer read-token' };

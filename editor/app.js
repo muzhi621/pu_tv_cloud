@@ -4455,16 +4455,20 @@ function panManualGuide(meta) {
     + '<ul><li>选好「网盘类型」后已经自动填好' + (prefsFile ? '（<code>' + esc(prefsFile)
       + '</code>）' : '') + '，通常不用改。</li>'
     + '<li>不确定是哪一个？终端 → 影音页「诊断」→「扫描宿主存储」，'
-    + '会列出 <code>shared_prefs</code> 里所有文件名和里面的键。</li></ul></details>'
+    + '会列出 <code>shared_prefs</code> 里所有文件名和里面的键。</li>'
+    + '<li>加固 jar 自己用的是 <code>NewWexFnw_preferences.xml</code>（里面有 '
+    + '<code>wex_quark_cookie</code>、<code>wex_guazi_token</code> 这些）。'
+    + '旧配置里指向别的文件、键名写成 <code>wx_…</code> 也没关系：'
+    + '下发时会自动镜像一份 <code>wex_…</code> 到 jar 的文件，不用手改。</li></ul></details>'
 
     + '<details class="pan-guide"><summary>② 键名 —— 那个文件里的「哪一行」</summary>'
     + '<p>一个 xml 里有很多键，这里要填 jar 真正读取的那一条。</p>'
     + (meta && meta.verified !== true
-      ? '<p class="pan-guide-warn"><b>这个网盘的键名还没在真机确认过。</b>'
-        + '下面的预设值是按 <code>wx_&lt;网盘&gt;_cookie</code> 的规律推测的。'
-        + '云端点「测试」通过只证明 Cookie 本身有效，不代表 jar 会读这个键 —— '
-        + '如果终端报「还没有配置 … Cookie」，请直接在终端登录该网盘一次，'
-        + '再用诊断页「导出网盘凭证」拿到 jar 真正读的键名（见 ④）。</p>'
+      ? '<p class="pan-guide-warn"><b>这个网盘的键名还没拿到终端回执。</b>'
+        + '预设值按 jar 自己的 <code>wex_&lt;网盘&gt;_cookie</code> 命名 —— '
+        + '真机 prefs 里 <code>wex_quark_cookie</code>、<code>wex_guazi_token</code> '
+        + '就是这个规律。云端点「测试」通过只证明 Cookie 本身有效，不代表 jar 会读这个键；'
+        + '若终端仍报「还没有配置 … Cookie」，请用诊断页「导出网盘凭证」拿真实键名（见 ④）。</p>'
       : '')
     + '<ul><li><b>它和浏览器里看到的 Cookie 名不是一回事。</b>'
     + '浏览器里是 <code>__pus</code>、<code>BDUSS</code> 这种；这里要填 jar 内部的键名'
@@ -4516,10 +4520,10 @@ function panManualForm(form, meta) {
   return '<div class="pan-manual">' + banner + panManualGuide(meta)
     + '<label class="df-field"><span>prefs 文件名（shared_prefs 目录下，要带 .xml）</span>'
     + '<input type="text" data-pan-input="prefsFile" value="' + esc(form.prefsFile)
-    + '" placeholder="NewWxovFw_preferences.xml"></label>'
+    + '" placeholder="NewWexFnw_preferences.xml"></label>'
     + '<label class="df-field"><span>键名（多个用逗号分隔，同一份值会写进每个键）</span>'
     + '<input type="text" data-pan-input="keys" value="' + esc(form.keys)
-    + '" placeholder="wx_quark_cookie"></label>'
+    + '" placeholder="wex_uc_cookie"></label>'
     + '<label class="df-field"><span>Cookie / 凭证值（也可以直接粘终端导出的 JSON）</span>'
     + '<textarea rows="4" data-pan-input="cookie" style="font-family:monospace"'
     + ' placeholder="__pus=...; __puus=...">' + esc(form.cookie) + '</textarea></label>'
@@ -4619,7 +4623,7 @@ async function savePanManual() {
     entries = imported.entries;
   } else {
     const keys = parsePanKeys(form.keys);
-    if (!prefsFile) { message('请先填 prefs 文件名（例如 NewWxovFw_preferences.xml）。', 'err'); return; }
+    if (!prefsFile) { message('请先填 prefs 文件名（例如 NewWexFnw_preferences.xml）。', 'err'); return; }
     if (!keys.length) { message('请填至少一个键名（例如 wx_quark_cookie）。', 'err'); return; }
     const value = String(form.cookie || '').trim();
     if (!value) { message('请粘贴 Cookie 值。', 'err'); return; }
@@ -5556,7 +5560,7 @@ function panInlineHtml(pan) {
     + '<label class="df-field"><span>prefs 文件名（shared_prefs 目录下）</span>'
     + '<input type="text" data-pan-input="prefsFile" data-pan-scope="inline" value="'
     + esc(pan.prefsFile || '')
-    + '" placeholder="NewWxovFw_preferences.xml"></label>'
+    + '" placeholder="NewWexFnw_preferences.xml"></label>'
     + '<label class="df-field"><span>键值对 JSON</span>'
     + '<textarea rows="5" data-pan-input="entries" data-pan-scope="inline"'
     + ' style="font-family:monospace"'

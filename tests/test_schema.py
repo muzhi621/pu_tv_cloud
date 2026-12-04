@@ -13,6 +13,7 @@ from cloud.schema import (
     VALID_MENU_IDS,
     empty_library,
     expand_iptv_channels,
+    expand_pan,
     normalize_document,
     normalize_library,
     normalize_sections,
@@ -1398,6 +1399,43 @@ class IptvPackageGroupsTests(unittest.TestCase):
         self.assertEqual(groups["g_00000011"]["sourceId"], "pkgref:pkg_aaaabbbb")
         self.assertEqual(groups["g_00000012"]["sourceId"], "")
         self.assertIn("pkgref:pkg_aaaabbbb", pkg_b["sources"])
+
+
+class ExpandPanMirrorTests(unittest.TestCase):
+    """网盘凭证的落点：jar 读的是它自己的 prefs 文件，键名带 wex_ 前缀。
+
+    真机 shared_prefs 实测 jar 的文件 NewWexFnw_preferences.xml 里有
+    wex_quark_cookie / wex_guazi_token / pan_credential_quark；云端历史配置写的
+    是 NewWxovFw_preferences.xml + wx_<网盘>_cookie，jar 一个键都不读。
+    """
+
+    LIBRARY = {"accounts": [
+        {"id": "pn_0000ac01", "prefsFile": "NewWxovFw_preferences.xml",
+         "entries": [{"key": "wx_uc_cookie", "value": "cToken=abc; __puus=def"}]},
+        {"id": "pn_0000bc01", "prefsFile": "NewWxovFw_preferences.xml",
+         "entries": [{"key": "wx_quark_cookie", "value": "__pus=xyz"}]},
+    ]}
+
+    def _expand(self):
+        sections, _ = normalize_sections(
+            {"pan": {"managed": True, "accountIds": ["pn_0000ac01", "pn_0000bc01"]}})
+        return expand_pan(sections, self.LIBRARY)
+
+    def test_mirrors_non_quark_to_jar_prefs(self):
+        out = self._expand()
+        files = {t["prefsFile"]: t["entries"] for t in out["pan"]["targets"]}
+        self.assertIn("NewWexFnw_preferences.xml", files)
+        self.assertEqual([e["key"] for e in files["NewWexFnw_preferences.xml"]],
+                         ["wex_uc_cookie"])
+        self.assertEqual(files["NewWexFnw_preferences.xml"][0]["value"],
+                         "cToken=abc; __puus=def")
+
+    def test_keeps_original_target_and_compat_fields(self):
+        out = self._expand()
+        files = [t["prefsFile"] for t in out["pan"]["targets"]]
+        self.assertIn("NewWxovFw_preferences.xml", files)
+        # v3.0.67 客户端只认 prefsFile/entries，仍指第一个目标，不能让老终端改文件。
+        self.assertEqual(out["pan"]["prefsFile"], "NewWxovFw_preferences.xml")
 
 
 if __name__ == "__main__":
