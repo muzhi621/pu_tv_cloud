@@ -783,6 +783,18 @@ GitHub，终端只请求自己的域名（和拉配置同一个域名，一定�
   **账号库赢**（否则设备文档里的旧 Cookie 会一直盖住新值）。
 - `prefsFile` / `entries` 是兼容字段，回填**第一个** target：v3.0.67 及更早的客户端
   只认这两个字段，因此新老终端能共用同一份配置（老终端只拿到第一个网盘）。
+- **jar 真正读的落点不是上面那个文件。** 加固 jar 自己用的是
+  `NewWexFnw_preferences.xml`，键名带 `wex_` 前缀（真机诊断实测：`wex_quark_cookie`
+  415 字、`wex_guazi_token`、`wex_quark_device_key`、`pan_credential_quark`）。
+  因此展开时会额外追加一个目标，把 `wx_<网盘>_cookie` 镜像成 `wex_<网盘>_cookie`：
+
+  ```json
+  { "prefsFile": "NewWexFnw_preferences.xml",
+    "entries": [{ "key": "wex_uc_cookie", "value": "…" }] }
+  ```
+
+  夸克除外：jar 会自己登录夸克并回写完整 Cookie，云端那份往往只有 `__pus` 半截，
+  覆盖过去会把更长的值降级，所以维持 jar 自管。镜像目标排在最后，老客户端不受影响。
 
 ## GET / POST /api/notify（仅 EdgeOne）
 
