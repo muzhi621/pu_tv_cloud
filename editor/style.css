@@ -749,9 +749,10 @@ body.login-page #toast { display: none; }
 /* 网盘账号有效性：状态列里显示结论，失效时红字。 */
 .pan-check { font-size: 12px; color: var(--muted-foreground); word-break: break-all; }
 .pan-check.err { color: var(--destructive, #d92d20); }
+/* 「勾了账号但没开接管」这类自相矛盾的提示，必须比普通 meta 显眼。 */
+.pan-warn { color: var(--destructive, #d92d20); }
 /* 自动测试状态条。 */
-.pan-auto-bar {
-  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+.pan-auto-bar {  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
   padding: 8px 10px; margin: 8px 0; font-size: 12.5px;
   border: 1px solid var(--border); border-radius: var(--radius-md);
   background: color-mix(in oklch, var(--foreground) 3%, transparent);

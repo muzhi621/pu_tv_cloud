@@ -1414,6 +1414,10 @@ def expand_pan(sections: dict, pan_library: dict | None = None) -> dict:
     targets = [{"prefsFile": name, "entries": items} for name, items in by_file.items()]
     pan_out = out["pan"]
     pan_out["targets"] = targets
+    # 有凭证就必须下发：`managed` 曾是独立开关，用户只勾账号没勾它时终端会整节
+    # 跳过（「云端配了但电视说没配」）；以「有内容」为准兜底，停用请取消勾选。
+    if targets:
+        pan_out["managed"] = True
     pan_out["prefsFile"] = targets[0]["prefsFile"] if targets else ""
     pan_out["entries"] = targets[0]["entries"] if targets else []
     return out

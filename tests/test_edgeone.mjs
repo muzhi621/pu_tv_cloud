@@ -3624,6 +3624,15 @@ test('网盘账号库：加密存储、脱敏、引用展开与下发链路', as
 
     const [unknown] = normalizeSections({ pan: { managed: true, accountIds: ['pn_deadbeef'] } });
     assert.deepEqual(expandPan(unknown, library).pan.targets, [], '引用失效不应下发空凭据');
+
+    // 「勾了账号但没开接管」是历史上最常见的空配置：终端读 managed=false 直接
+    // 跳过整节，云端却显示已配置。展开阶段以「有凭证」为准兜底打开。
+    const [off] = normalizeSections({
+      pan: { managed: false, accountIds: ['pn_0000abcd'] },
+    });
+    const fixed = expandPan(off, library);
+    assert.equal(fixed.pan.managed, true, '有凭证时必须下发，不能被 managed=false 静默跳过');
+    assert.equal(fixed.pan.targets.length, 1);
   });
 
   await t.test('GET /api/config 把账号库里的 Cookie 展开进设备文档', async () => {

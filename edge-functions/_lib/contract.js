@@ -1513,6 +1513,11 @@ export function expandPan(sections, panLibrary = null) {
 
   const targets = [...byFile].map(([prefsFile, entries]) => ({ prefsFile, entries }));
   out.pan.targets = targets;
+  // 展开出凭证就一定要下发：`managed` 历史上是与「勾账号」并列的独立开关，
+  // 用户常只勾账号、忘了勾它，终端读到 managed=false 就整节跳过——表现成
+  // 「云端明明配了，电视还说没配」。这里以「有内容」为准兜底打开，避免再产出
+  // 这种自相矛盾的配置；要停用就取消勾选账号（或清空内联凭证）。
+  if (targets.length) out.pan.managed = true;
   const first = targets[0];
   out.pan.prefsFile = first ? first.prefsFile : '';
   out.pan.entries = first ? first.entries : [];

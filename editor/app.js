@@ -5489,6 +5489,11 @@ function devicePanBlock() {
       + esc(state.panError || '检查「访问令牌（读）」') + '。</p>' + panInlineHtml(pan);
   }
   const picked = arr(pan.accountIds);
+  if (picked.length && pan.managed !== true) {
+    // 服务端展开时会兜底打开，但这里先说清楚：否则用户以为勾了就等于下发。
+    html += '<p class="meta pan-warn">已勾选账号，但「云端接管本节」没开——终端会忽略整节。'
+      + '保存时会自动打开。</p>';
+  }
   if (!accounts.length) {
     html += '<p class="meta">账号库还是空的：先到「<b>网盘配置</b>」页添加一个网盘账号'
       + '（夸克/115 可直接扫码，其它手工填 Cookie），再回来这里勾选。</p>'
@@ -6320,6 +6325,11 @@ function applyDfControl(target) {
     if (target.checked) current.add(target.dataset.value);
     else current.delete(target.dataset.value);
     setPath(state.doc.sections, path, [...current]);
+    // 勾了账号就顺手打开「云端接管本节」：两个开关分开时，用户只勾账号
+    // 不勾开关，终端会整节跳过（云端存着凭证但电视报没配置）。
+    if (path === 'pan.accountIds' && target.checked) {
+      setPath(state.doc.sections, 'pan.managed', true);
+    }
     markDirty();
     // 站点清单跟着「勾选的源」走：勾上/取消一个源必须立刻重绘，
     // 否则下面列的还是上一次的站点，用户会以为勾了没反应。
