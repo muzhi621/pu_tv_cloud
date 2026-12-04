@@ -745,7 +745,7 @@ GitHub，终端只请求自己的域名（和拉配置同一个域名，一定�
 | `rename` | `{id,label}` | 只改显示名，不动凭据 |
 | `delete` | `{id}` | 删账号，返回 `affectedDevices`（引用它的终端台数） |
 | `reveal` | `{id?}` | 取明文键值（管理员核对/迁移）；不传 `id` 返回全部 |
-| `check` | `{id}` | 用网盘自己的接口校验 Cookie：夸克/115/百度可判定，其它返回 `unsupported` |
+| `check` | `{id}` | 用网盘自己的接口校验 Cookie：夸克/115/百度/UC 可判定，其它返回 `unsupported` |
 | `login-start` | `{provider,label?,prefsFile?,keys?,accountId?}` | 返回 `{sessionId, qr:{type,content|url}, tip, debug}`；带 `accountId` 表示「重新扫码刷新该账号」 |
 | `login-poll` | `{sessionId}` | 返回 `{status:wait\|scanned\|confirmed\|expired\|error}`；`confirmed` 时写库并回 `account` + `updated`（`true`=覆盖原账号，`false`=新建） |
 | `cancel` | `{sessionId}` | 放弃本次扫码 |
@@ -757,9 +757,10 @@ GitHub，终端只请求自己的域名（和拉配置同一个域名，一定�
 
 | provider | 扫码 | 拿到的凭据 | 备注 |
 |---|---|---|---|
-| `quark` | ✅ | CAS 登录态 Cookie | `getTokenForQrcodeLogin` → `getServiceTicketByQrcodeToken` → `cas/login?st=` 收 Cookie。**轮询必须带 `client_id=532`**：漏了会恒返回 `50004002 Token Not Found`，表象是「扫码后一直等待」 |
+| `quark` | ✅ | CAS 登录态 Cookie | `getTokenForQrcodeLogin` → 扫 `su.quark.cn/4_eMHBJ?token=` → `getServiceTicketByQrcodeToken`（**必须带 `client_id=532`**，漏了恒返回 `50004002 Token Not Found`，表象是「扫码后一直等待」）→ **`pan.quark.cn/account/info?st=<ticket>`** 换 `__pus/__puus`。不要走 `cas/login`：它压根不解析 `st`，只会回登录表单 |
 | `115` | ✅ | `UID/CID/SEID/KID` | `qrcodeapi.115.com` 取 token → `passportapi…/check/sso` 轮询并收 Cookie |
 | `baidu` | ⚠️ 实验 | `BDUSS` | 轮询通道对非浏览器来源常超时，超时按「未扫码」处理 |
+| `uc` | ❌（可校验） | `__pus/__puus` | 登录流程有滑块，云端不跑扫码；但 `check` 会用 `pc-api.uc.cn/1/clouddrive/file/sort` 判 Cookie 死活 |
 | 其它 | ❌ | — | 登录态是 token 而非 Cookie，与 jar 期望不一致，只提供手工填写 |
 
 每个流程都会回 `debug:[{step,status,body}]`（截断 240 字符），编辑器在扫码弹窗里

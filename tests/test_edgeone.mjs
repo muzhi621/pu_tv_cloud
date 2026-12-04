@@ -37,7 +37,9 @@ import {
 import {
   onRequestGet as notifyGet, onRequestPost as notifyPost,
 } from '../edge-functions/api/notify/index.js';
-import { PAN_PROVIDERS } from '../edge-functions/_lib/pan_providers.js';
+import {
+  PAN_PROVIDERS, supportsQrLogin, validatePanCookie,
+} from '../edge-functions/_lib/pan_providers.js';
 import { handle, optionsHandler, readJsonBody } from '../edge-functions/_lib/http.js';
 import { listDevices as storageListDevices } from '../edge-functions/_lib/storage.js';
 import {
@@ -3992,5 +3994,46 @@ test('通知渠道库：加密保存、脱敏、试发与失效通知', async (t
     const listed = await json(await list());
     assert.deepEqual(listed.channels, []);
     assert.deepEqual(listed.settings.channelIds, []);
+  });
+});
+
+test('UC 网盘：可校验但不出现在扫码入口', async (t) => {
+  await t.test('扫码能力只给实现了 start 的网盘', () => {
+    assert.equal(supportsQrLogin('quark'), true);
+    assert.equal(supportsQrLogin('115'), true);
+    assert.equal(supportsQrLogin('uc'), false, 'UC 只有 validate，不能冒出扫码按钮');
+    assert.equal(supportsQrLogin('custom'), false);
+  });
+
+  await t.test('用文件列表接口判断 Cookie 死活', async () => {
+    const savedFetch = globalThis.fetch;
+    let seenUrl = '';
+    let seenCookie = '';
+    let payload = { status: 200, code: 0, data: { list: [] } };
+    globalThis.fetch = async (url, init = {}) => {
+      seenUrl = String(url);
+      seenCookie = (init.headers && (init.headers.Cookie || init.headers.cookie)) || '';
+      return new Response(JSON.stringify(payload), {
+        status: 200, headers: { 'content-type': 'application/json' },
+      });
+    };
+    try {
+      const ok = await validatePanCookie('uc', '__pus=abc; __puus=def');
+      assert.equal(ok.ok, true);
+      assert.ok(seenUrl.includes('pc-api.uc.cn/1/clouddrive/file/sort'), '要打文件列表接口');
+      assert.match(seenCookie, /__pus=abc/, 'Cookie 必须原样带上');
+
+      payload = { status: 200, code: 31001, message: 'not login' };
+      const bad = await validatePanCookie('uc', '__pus=expired');
+      assert.equal(bad.ok, false, 'code 非 0 必须判失效');
+      assert.match(bad.message, /31001/);
+    } finally {
+      globalThis.fetch = savedFetch;
+    }
+  });
+
+  await t.test('没有校验能力的网盘仍返回 unsupported', async () => {
+    const res = await validatePanCookie('aliyun', 'x');
+    assert.equal(res.unsupported, true);
   });
 });

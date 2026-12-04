@@ -581,20 +581,46 @@ async function baiduValidate(cookie) {
 
 /* ---------------- 分发 ---------------- */
 
+/**
+ * UC 网盘校验（无扫码）。
+ *
+ * UC 与夸克同属阿里，接口形状一致：拿文件列表探一次，能返回 code:0 就说明
+ * 登录态有效。实测 `file/sort` 对未登录 Cookie 返回 code != 0，不会误判。
+ */
+async function ucValidate(cookie) {
+  const res = await request(
+    'https://pc-api.uc.cn/1/clouddrive/file/sort?pr=UCBrowser&fr=pc'
+      + '&pdir_fid=0&_page=1&_size=1&_fetch_total=1&_sort=file_type:asc,updated_at:desc',
+    { headers: { Cookie: cookie, Referer: 'https://drive.uc.cn/' } },
+  );
+  const json = res.json || {};
+  const ok = json.status === 200 && json.code === 0;
+  return {
+    ok,
+    nickname: '',
+    message: ok ? '' : `校验失败：HTTP ${res.status} ${snippet(res.text)}`,
+  };
+}
+
 const FLOWS = {
   quark: { start: quarkStart, poll: quarkPoll, validate: quarkValidate },
   115: { start: n115Start, poll: n115Poll, validate: n115Validate },
   baidu: { start: baiduStart, poll: baiduPoll, validate: baiduValidate },
+  // UC 不支持扫码（登录流程要滑块，云端跑不动），但校验可以：与夸克同源，
+  // 用文件列表接口探一次就知道 Cookie 还活着没有。
+  uc: { validate: ucValidate },
 };
 
 export function supportsQrLogin(providerId) {
-  return !!FLOWS[providerId];
+  // 只有实现了 start 的才算支持扫码：UC 只有 validate，别让它出现在扫码入口。
+  const flow = FLOWS[providerId];
+  return !!(flow && flow.start);
 }
 
 /** 发起扫码：返回 {ok, session, qr, tip, debug}。 */
 export async function startPanLogin(providerId) {
   const flow = FLOWS[providerId];
-  if (!flow) return { ok: false, message: '该网盘暂不支持云端扫码，请手工填写 Cookie' };
+  if (!flow || !flow.start) return { ok: false, message: '该网盘暂不支持云端扫码，请手工填写 Cookie' };
   try {
     return await flow.start();
   } catch (error) {
@@ -605,7 +631,7 @@ export async function startPanLogin(providerId) {
 /** 轮询扫码状态：{status: wait|scanned|confirmed|error, cookie?, nickname?, debug?}。 */
 export async function pollPanLogin(providerId, session) {
   const flow = FLOWS[providerId];
-  if (!flow) return { status: 'error', message: '该网盘不支持云端扫码' };
+  if (!flow || !flow.poll) return { status: 'error', message: '该网盘不支持云端扫码' };
   try {
     return await flow.poll(session || {});
   } catch (error) {
