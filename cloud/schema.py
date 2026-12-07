@@ -260,6 +260,8 @@ DEFAULT_VOD: dict = {
     "siteIds": [],
     # 打开影音时默认选中的站点 id；只是首屏选谁，不是白名单（白名单是 siteIds）。
     "defaultSiteId": "",
+    # 打开影音时默认进入的线路（源）id；只决定首屏进哪条，不参与下发过滤。
+    "defaultSourceId": "",
     # 展开产物 / 锁定快照载体，与 contract.js 的 DEFAULT_VOD 对齐。
     "sources": [],
     "sites": [],
@@ -1193,6 +1195,13 @@ def normalize_vod(part: dict, warnings: list[str]) -> dict:
         warnings.append("vod.defaultSiteId: 忽略格式非法的站点 id %s" % raw_default_site)
     else:
         base["defaultSiteId"] = raw_default_site
+
+    # 默认线路：只做格式校验；FC 版没有全局资源库，归属由客户端展开时复核。
+    raw_default_source = _str(part.get("defaultSourceId"), "", "vod.defaultSourceId", 32)
+    if raw_default_source and not _LIB_VOD_SOURCE_ID_RE.match(raw_default_source):
+        warnings.append("vod.defaultSourceId: 忽略格式非法的线路 id %s" % raw_default_source)
+    else:
+        base["defaultSourceId"] = raw_default_source
 
     # 内联源 / 站点：既可能是服务端展开的产物，也可能是人工写死的快照。
     # FC 版没有全局资源库，这两个字段是 TVBox 配置唯一的落地处。

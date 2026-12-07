@@ -241,6 +241,9 @@ export const DEFAULT_VOD = {
   // 打开影音时默认选中的站点 id（必须在最终下发的 sites 里，否则清空）。
   // 只是「首屏选谁」，不是访问白名单——白名单仍然是 siteIds。
   defaultSiteId: '',
+  // 打开影音时默认进入的线路（源）id。多线路时决定首屏进哪条，
+  // 同样是「首屏选谁」，不参与下发过滤；展开时校验确实有站点。
+  defaultSourceId: '',
   // 展开后的产物（GET 时由 expandVodSites 写入），也是锁定快照的载体：
   // lockLibrary 为 true 时终端只认这两个字段，不再跟随资源库。
   sources: [],
@@ -1265,6 +1268,14 @@ function normalizeVod(part, warnings) {
     base.defaultSiteId = rawDefaultSite;
   }
 
+  // 默认线路：与默认站点同理，只做格式校验；是否真有站点由 expandVodSites 复核。
+  const rawDefaultSource = str(part.defaultSourceId, '', 'vod.defaultSourceId', 32);
+  if (rawDefaultSource && !LIB_VOD_SOURCE_ID_RE.test(rawDefaultSource)) {
+    warnings.push(`vod.defaultSourceId: 忽略格式非法的线路 id ${rawDefaultSource}`);
+  } else {
+    base.defaultSourceId = rawDefaultSource;
+  }
+
   // 锁定快照 / 手工内联：只做字段级裁剪，不深究语义（它们本来就是从
   // expandVodSites 产物或编辑器写回来的，结构已经受控）。
   base.sources = inlineVodSources(part.sources, warnings);
@@ -1410,6 +1421,13 @@ function pickVodDefaultSiteId(raw, sites, fallback) {
   return '';
 }
 
+/** 默认线路必须落在勾选且有站点的源上，否则终端会进一条空线路。 */
+function pickVodDefaultSourceId(raw, sourceIds, sites) {
+  const picked = new Set(sourceIds);
+  const withSites = new Set(sites.map((site) => site && site.sourceId));
+  return typeof raw === 'string' && raw && picked.has(raw) && withSites.has(raw) ? raw : '';
+}
+
 export function expandVodSites(sections, library = null) {
   const vod = sections && sections.vod;
   if (!vod) return sections;
@@ -1425,6 +1443,11 @@ export function expandVodSites(sections, library = null) {
     out.vod.sources = inlineSources;
     out.vod.sites = inlineSites;
     out.vod.defaultSiteId = pickVodDefaultSiteId(vod.defaultSiteId, inlineSites, libDefault);
+    out.vod.defaultSourceId = pickVodDefaultSourceId(
+      vod.defaultSourceId,
+      inlineSources.map((item) => item.id),
+      inlineSites,
+    );
     return out;
   }
   // 解析接口不属于任何单个源：一份配置里的多个网盘族共用同一组 jx。
@@ -1451,13 +1474,19 @@ export function expandVodSites(sections, library = null) {
     if (source) picked.push(source);
   }
   const sourceIdSet = new Set(picked.map((item) => item.id));
+  // siteIds 是「整源勾选之外的补充」，不是整源的下发过滤器。
+  // 之前的写法 `allowSiteIds && !allowSiteIds.has(site.id) -> skip` 会让
+  // 只要 siteIds 有一个单独勾选的站点，整源勾选的两条线路里就只剩那一条
+  // 有勾选站点的线路——编辑器写着「整源勾选下发全部站点」，实际却没下发。
+  // 现在：勾选的源 -> 全量站点；未勾选源下单独勾选的站点 -> 也带上。
   const allowSiteIds = Array.isArray(vod.siteIds) && vod.siteIds.length
     ? new Set(vod.siteIds)
     : null;
   const sites = [];
   for (const site of libSites) {
-    if (!sourceIdSet.has(site.sourceId)) continue;
-    if (allowSiteIds && !allowSiteIds.has(site.id)) continue;
+    const inPickedSource = sourceIdSet.has(site.sourceId);
+    const individuallyPicked = allowSiteIds && allowSiteIds.has(site.id);
+    if (!inPickedSource && !individuallyPicked) continue;
     sites.push({
       id: site.id,
       sourceId: site.sourceId,
@@ -1500,6 +1529,13 @@ export function expandVodSites(sections, library = null) {
   }));
   out.vod.sites = sites;
   out.vod.defaultSiteId = pickVodDefaultSiteId(vod.defaultSiteId, sites, libDefault);
+  // 默认线路：必须在勾选源里、且那条线路确实有站点下发。否则终端会落进一条
+  // 空线路（什么都不显示）。留空时终端按「默认站点所属线路 → 第一条线路」兜底。
+  out.vod.defaultSourceId = pickVodDefaultSourceId(
+    vod.defaultSourceId,
+    picked.map((item) => item.id),
+    sites,
+  );
   return out;
 }
 

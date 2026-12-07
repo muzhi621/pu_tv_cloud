@@ -1679,7 +1679,7 @@ test('资源库文档模型：id 规则、上限与协议校验', async (t) => {
   await t.test('设备 vod 节：默认值、上限与类型校验', () => {
     const [sections] = normalizeSections({});
     assert.deepEqual(sections.vod, {
-      managed: false, sourceIds: [], siteIds: [], defaultSiteId: '',
+      managed: false, sourceIds: [], siteIds: [], defaultSiteId: '', defaultSourceId: '',
       sources: [], sites: [], parses: [], lockLibrary: false, libraryRevision: 0,
     });
 
@@ -2036,7 +2036,7 @@ test('资源库 API 与设备引用：写入、409、懒触发生效与锁定隔
     // 没有库引用 → 不 bump，revision 原样
     assert.equal(doc.revision, 5);
     assert.deepEqual(doc.sections.vod, {
-      managed: false, sourceIds: [], siteIds: [], defaultSiteId: '',
+      managed: false, sourceIds: [], siteIds: [], defaultSiteId: '', defaultSourceId: '',
       sources: [], sites: [], parses: [], lockLibrary: false, libraryRevision: 0,
     });
     assert.deepEqual(doc.sections.iptv.packageIds, []);
@@ -2235,13 +2235,64 @@ test('TVBox 源与站点：库字段、按源展开、白名单与锁定隔离',
     assert.equal(out.vod.sites[0].key, undefined);
   });
 
-  await t.test('siteIds 白名单把站点收窄到一个', () => {
+  await t.test('siteIds 只补充未勾选源的站点，不裁剪整源勾选的线路', () => {
     const library = buildLibrary();
+    // 编辑器语义：整源勾选 = 该源全量站点；siteIds 里的站点是额外补充，
+    // 不能反过来把整源勾选的站点筛掉。以前只要 siteIds 非空，两条线路里
+    // 就只剩被单独勾选的那条——终端「选线路」于是只剩一条。
     const [sections] = normalizeSections({
-      vod: { managed: true, sourceIds: [SOURCE_A], siteIds: [`${SOURCE_A}:a2`] },
+      vod: { managed: true, sourceIds: [SOURCE_A, SOURCE_B], siteIds: [`${SOURCE_A}:a2`] },
     });
     const out = expandVodSites(sections, library);
-    assert.deepEqual(out.vod.sites.map((item) => item.id), [`${SOURCE_A}:a2`]);
+    assert.deepEqual(out.vod.sources.map((item) => item.id), [SOURCE_A, SOURCE_B]);
+    assert.deepEqual(out.vod.sites.map((item) => item.id),
+      [`${SOURCE_A}:a1`, `${SOURCE_A}:a2`, `${SOURCE_B}:b1`]);
+  });
+
+  await t.test('默认线路：勾选且有站点才下发，失效或空线路清空', () => {
+    const library = buildLibrary();
+    const [picked] = normalizeSections({
+      vod: {
+        managed: true,
+        sourceIds: [SOURCE_A, SOURCE_B],
+        defaultSourceId: SOURCE_B,
+      },
+    });
+    assert.equal(expandVodSites(picked, library).vod.defaultSourceId, SOURCE_B);
+
+    // 默认线路指向没勾选的源：终端会落到一条不存在的线路，必须清空
+    const [notPicked] = normalizeSections({
+      vod: { managed: true, sourceIds: [SOURCE_A], defaultSourceId: SOURCE_B },
+    });
+    assert.equal(expandVodSites(notPicked, library).vod.defaultSourceId, '');
+
+    // 源被勾了但站点全被白名单裁掉（老语义的极端情况）时也要清空；
+    // 现在整源勾选会带全量站点，用站点全空的库来模拟。
+    const emptyLib = buildLibrary();
+    emptyLib.vod.sites = [];
+    const [noSites] = normalizeSections({
+      vod: { managed: true, sourceIds: [SOURCE_A], defaultSourceId: SOURCE_A },
+    });
+    assert.equal(expandVodSites(noSites, emptyLib).vod.defaultSourceId, '');
+
+    // 老文档没有这个字段 → 空串（终端回退默认站点所属线路）
+    const [legacy] = normalizeSections({ vod: { managed: true, sourceIds: [SOURCE_A] } });
+    assert.equal(expandVodSites(legacy, library).vod.defaultSourceId, '');
+  });
+
+  await t.test('默认站点测试里的窄白名单不再裁掉勾选源', () => {
+    const library = buildLibrary();
+    const [narrowed] = normalizeSections({
+      vod: {
+        managed: true,
+        sourceIds: [SOURCE_A],
+        siteIds: [`${SOURCE_A}:a1`],
+        defaultSiteId: `${SOURCE_A}:a2`,
+      },
+    });
+    // a2 仍随整源勾选中下发，所以默认站点不再被清空
+    const out = expandVodSites(narrowed, library);
+    assert.equal(out.vod.defaultSiteId, `${SOURCE_A}:a2`);
   });
 
   await t.test('默认站点：在列表里就下发，被排除则清空', () => {
@@ -2252,14 +2303,13 @@ test('TVBox 源与站点：库字段、按源展开、白名单与锁定隔离',
     const out = expandVodSites(sections, library);
     assert.equal(out.vod.defaultSiteId, `${SOURCE_A}:a2`, '默认站点要随文档下发');
 
-    // 白名单只留 a1：默认站点 a2 已经不下发了，必须清空——否则终端会拿一个
+    // 站点不在任何下发线路里（引用了已删的源）→ 必须清空，否则终端会拿一个
     // 不存在的站点去开首页，表现为「打开影音直接报错」。
     const [narrowed] = normalizeSections({
       vod: {
         managed: true,
         sourceIds: [SOURCE_A],
-        siteIds: [`${SOURCE_A}:a1`],
-        defaultSiteId: `${SOURCE_A}:a2`,
+        defaultSiteId: 'vs_deleted00:gone',
       },
     });
     assert.equal(expandVodSites(narrowed, library).vod.defaultSiteId, '');
@@ -2305,11 +2355,11 @@ test('TVBox 源与站点：库字段、按源展开、白名单与锁定隔离',
     });
     assert.equal(expandVodSites(explicit, library).vod.defaultSiteId, `${SOURCE_A}:a1`);
 
-    // 库级默认的站点没被下发（白名单只留 a1）→ 不能硬塞，回退空串
+    // 整源勾选时库级默认站点随全量站点下发，即便 siteIds 只列了 a1 也不裁掉 a2
     const [narrowed] = normalizeSections({
       vod: { managed: true, sourceIds: [SOURCE_A], siteIds: [`${SOURCE_A}:a1`] },
     });
-    assert.equal(expandVodSites(narrowed, library).vod.defaultSiteId, '');
+    assert.equal(expandVodSites(narrowed, library).vod.defaultSiteId, `${SOURCE_A}:a2`);
 
     // 悬空 id 入库时就丢掉，不让它一路传到终端
     const [dropped, warnings] = normalizeLibrary({
@@ -2346,12 +2396,14 @@ test('TVBox 源与站点：库字段、按源展开、白名单与锁定隔离',
     assert.equal(out.vod.sources[0].defaultSiteId, `${SOURCE_A}:a2`, '线路默认站点要随源下发');
     assert.equal(out.vod.sources[1].defaultSiteId, '');
 
-    // 白名单把 a2 裁掉 → 这条线路的默认也要跟着空：
+    // 线路默认的站点已不在下发列表里（站点从库里删掉）→ 这条线路的默认要跟着空：
     // 否则终端切到该线路会去开一个根本不下发的站点。
+    const trimmedLib = buildLibrary();
+    trimmedLib.vod.sites = trimmedLib.vod.sites.filter((site) => site.id !== `${SOURCE_A}:a2`);
     const [narrowed] = normalizeSections({
-      vod: { managed: true, sourceIds: [SOURCE_A], siteIds: [`${SOURCE_A}:a1`] },
+      vod: { managed: true, sourceIds: [SOURCE_A] },
     });
-    assert.equal(expandVodSites(narrowed, library).vod.sources[0].defaultSiteId, '');
+    assert.equal(expandVodSites(narrowed, trimmedLib).vod.sources[0].defaultSiteId, '');
   });
 
   await t.test('多源同时选中：站点合并、源按引用顺序', () => {    const library = buildLibrary();

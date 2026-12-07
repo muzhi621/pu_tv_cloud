@@ -5695,6 +5695,8 @@ function deviceVodBlock() {
   // 「默认站点」只能从这里选——选一个根本不下发的站点没有意义，服务端
   // expandVodSites 展开时也会把它清空（否则终端会去开一个不存在的站点）。
   const defaultSite = String(vod.defaultSiteId || '');
+  // 默认线路：只列勾选的源，且只在该源确实有站点时有意义（空线路进不去）。
+  const defaultSource = String(vod.defaultSourceId || '');
   // 资源库级默认站点：这一项留空时终端就用它（服务端展开时兜底），
   // 所以下拉里要写清楚「跟随时会用谁」，而不是笼统写「第一个站点」。
   const libDefaultSite = String(
@@ -5754,6 +5756,19 @@ function deviceVodBlock() {
         + '清空这些站点勾选</button></div>'
         + '</details>'
       : '')
+    + '<label class="df-field"><span>默认线路（打开影音时自动进入，多源时生效）</span>'
+    + '<select data-df="vod.defaultSourceId">'
+    + '<option value="">不指定（跟随默认站点所属线路 / 第一条线路）</option>'
+    + pickedSources.map((sid) => {
+      const src = sources.find((item) => item.id === sid);
+      const count = allSites.filter((site) => site.sourceId === sid).length;
+      return '<option value="' + esc(sid) + '"' + (defaultSource === sid ? ' selected' : '') + '>'
+        + esc((src && (src.name || src.url)) || sid) + '（' + count + ' 个站点）</option>';
+    }).join('')
+    + '</select></label>'
+    + '<p class="meta">只决定「打开影音先进入哪条线路」；终端切线路后，'
+    + '下面的「选站点」清单与首页内容跟随该线路。选中的源被取消后，'
+    + '服务端会清掉这个默认值。</p>'
     + '<label class="df-field"><span>默认站点（打开影音时自动选中）</span>'
     + '<select data-df="vod.defaultSiteId">'
     + '<option value="">' + (libDefaultHit

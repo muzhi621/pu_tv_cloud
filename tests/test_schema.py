@@ -653,6 +653,23 @@ class VodSectionTests(unittest.TestCase):
         self.assertEqual(sections["vod"]["defaultSiteId"], "")
         self.assertTrue(any("vod.defaultSiteId" in w for w in warnings))
 
+    def test_vod_default_source(self):
+        """默认线路：合法源 id 原样保留，非法格式清空并记 warning，缺省为空串。"""
+        sections, _ = normalize_sections({
+            "vod": {
+                "sourceIds": ["vs_aaaaaaaa", "vs_bbbbbbbb"],
+                "defaultSourceId": "vs_bbbbbbbb",
+            },
+        })
+        self.assertEqual(sections["vod"]["defaultSourceId"], "vs_bbbbbbbb")
+
+        sections, _ = normalize_sections({"vod": {"sourceIds": []}})
+        self.assertEqual(sections["vod"]["defaultSourceId"], "")
+
+        sections, warnings = normalize_sections({"vod": {"defaultSourceId": "not-a-source"}})
+        self.assertEqual(sections["vod"]["defaultSourceId"], "")
+        self.assertTrue(any("vod.defaultSourceId" in w for w in warnings))
+
     def test_vod_source_url_mode_roundtrip(self):
         """双轨：url/mode 在设备内联源与资源库源里都不被规范化丢掉。"""
         sections, _ = normalize_sections({
