@@ -107,6 +107,15 @@ function vodSourceMode(value) {
   return value === 'url' ? 'url' : 'parsed';
 }
 
+/**
+ * 定时有效性检测的结论。老配置没有这个字段时一律 unchecked：
+ * 不能拿一段不存在的检测数据去跳过本来能用的源/站点。
+ */
+const VOD_HEALTH_STATES = new Set(['ok', 'down']);
+function vodHealth(value) {
+  return typeof value === 'string' && VOD_HEALTH_STATES.has(value) ? value : 'unchecked';
+}
+
 /* ---------------- 全局资源库（与设备文档解耦） ----------------
  * 库独立存在 library_current，设备只保存 id 引用：
  *   iptv.packageIds → library.iptv.packages[].id
@@ -116,6 +125,7 @@ function vodSourceMode(value) {
 export const LIBRARY_SCHEMA_VERSION = 1;
 export const MAX_LIBRARY_SOURCES = 30;
 export const MAX_VOD_SOURCES = 20;
+export const MAX_MANUAL_SEED_URLS = 50;
 export const MAX_VOD_SITES = 500;
 export const MAX_VOD_SITES_PER_SOURCE = 200;
 /** jx 解析接口条数上限：一份配置通常 4~10 条，20 足够且不会撑大文档。 */
@@ -1286,6 +1296,10 @@ function inlineVodSources(raw, warnings) {
       spiderMd5: str(entry.spiderMd5, parsed.md5, 'vod.sources.spiderMd5', 64),
       spiderFlavor: vodFlavor(entry.spiderFlavor),
       mode: vodSourceMode(entry.mode),
+      health: vodHealth(entry.health),
+      failCount: lenientInt(entry.failCount, 0, 0, 9999),
+      lastCheckAt: str(entry.lastCheckAt, '', 'vod.sources.lastCheckAt', 40),
+      lastOkAt: str(entry.lastOkAt, '', 'vod.sources.lastOkAt', 40),
     });
   }
   if (raw.length > MAX_VOD_SOURCES) {
@@ -1324,6 +1338,9 @@ function inlineVodSites(raw, warnings) {
       type: lenientInt(entry.type, 0, 0, 4),
       searchable: lenientInt(entry.searchable, 0, 0, 2),
       quickSearch: lenientInt(entry.quickSearch, 0, 0, 2),
+      health: vodHealth(entry.health),
+      failCount: lenientInt(entry.failCount, 0, 0, 9999),
+      lastCheckAt: str(entry.lastCheckAt, '', 'vod.sites.lastCheckAt', 40),
     });
   }
   if (raw.length > MAX_VOD_SITES) {
@@ -1450,6 +1467,9 @@ export function expandVodSites(sections, library = null) {
       type: site.type,
       searchable: site.searchable,
       quickSearch: site.quickSearch,
+      // 有效性检测结论只作为「优先选谁」的提示下发，终端仍有自己的失败兜底。
+      health: vodHealth(site.health),
+      failCount: lenientInt(site.failCount, 0, 0, 9999),
     });
     if (sites.length >= MAX_VOD_SITES) break;
   }
@@ -1472,6 +1492,8 @@ export function expandVodSites(sections, library = null) {
     defaultSiteId: (deliveredSites.get(item.id) || new Set()).has(item.defaultSiteId || '')
       ? item.defaultSiteId
       : '',
+    health: vodHealth(item.health),
+    failCount: lenientInt(item.failCount, 0, 0, 9999),
   }));
   out.vod.sites = sites;
   out.vod.defaultSiteId = pickVodDefaultSiteId(vod.defaultSiteId, sites, libDefault);
@@ -1663,7 +1685,7 @@ export function emptyLibrary() {
     iptv: { sources: [], packages: [], epgUrl: '' },
     // defaultSiteId：库级默认站点。设备/套餐没单独指定时用它，
     // 打开影音自动选中的就是这个站点。
-    vod: { sources: [], sites: [], parses: [], defaultSiteId: '' },
+    vod: { sources: [], sites: [], parses: [], manualSeedUrls: [], defaultSiteId: '' },
     // 在线更新版本：与 IPTV 源、TVBox 源并列的第三类资源。
     // 套餐里选定一条后展开写入设备文档的 sections.update（版本号 + 按架构直链），
     // 终端据此判定「有新版本」并直接从该地址下载。
@@ -1822,7 +1844,18 @@ function normalizeLibraryIptv(part, warnings) {
 
 function normalizeLibraryVod(part, warnings) {
   const raw = libraryObject(part, 'library.vod');
-  const out = { sources: [], sites: [], parses: [], defaultSiteId: '' };
+  const out = { sources: [], sites: [], parses: [], manualSeedUrls: [], defaultSiteId: '' };
+
+  // 手工收集的候选接口：采集器下次运行时会把它们和自动发现的目录条目一起抓取。
+  // 只存地址，不直接下发给终端，避免未验证的站点影响正在播放的设备。
+  const rawSeeds = stringArray(raw.manualSeedUrls, 'library.vod.manualSeedUrls',
+    MAX_MANUAL_SEED_URLS);
+  if (rawSeeds !== undefined && rawSeeds !== null) {
+    if (Array.isArray(raw.manualSeedUrls) && raw.manualSeedUrls.length > MAX_MANUAL_SEED_URLS) {
+      warnings.push(`library.vod.manualSeedUrls: 超过 ${MAX_MANUAL_SEED_URLS} 个上限，已截断`);
+    }
+    out.manualSeedUrls = rawSeeds.filter((url) => URL_RE.test(url));
+  }
 
   if (raw.sources !== undefined && raw.sources !== null) {
     if (!Array.isArray(raw.sources)) throw new ConfigError('library.vod.sources 必须是数组');
@@ -1864,6 +1897,10 @@ function normalizeLibraryVod(part, warnings) {
         // 线路自己的默认站点：终端「选线路」切到这条线路时落在这里。
         // 归属校验放在站点解析之后（站点可能被上限截断）。
         defaultSiteId: str(item.defaultSiteId, '', 'library.vod.sources.defaultSiteId', 96),
+        health: vodHealth(item.health),
+        failCount: lenientInt(item.failCount, 0, 0, 9999),
+        lastCheckAt: str(item.lastCheckAt, '', 'library.vod.sources.lastCheckAt', 40),
+        lastOkAt: str(item.lastOkAt, '', 'library.vod.sources.lastOkAt', 40),
       });
     }
   }
@@ -1932,6 +1969,9 @@ function normalizeLibraryVod(part, warnings) {
         searchable: lenientInt(item.searchable, 0, 0, 2),
         quickSearch: lenientInt(item.quickSearch, 0, 0, 2),
         note: str(item.note, '', `library.vod.sites[${id}].note`, 200),
+        health: vodHealth(item.health),
+        failCount: lenientInt(item.failCount, 0, 0, 9999),
+        lastCheckAt: str(item.lastCheckAt, '', 'library.vod.sites.lastCheckAt', 40),
       });
     }
   }

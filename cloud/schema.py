@@ -197,6 +197,16 @@ def _vod_flavor(value: Any) -> str:
 def _vod_source_mode(value: Any) -> str:
     """TVBox 源下发模式：parsed（云端展开站点，默认）| url（终端自己拉配置）。"""
     return "url" if value == "url" else "parsed"
+
+
+def _vod_health(value: Any) -> str:
+    """有效性检测结论：ok 可用 / down 连续失败 / unchecked 未检测。
+
+    缺省 unchecked 而不是 ok：老配置没有检测字段时，终端不能因为一段
+    过期数据就跳过原本能用的站点。
+    """
+    text = _str(value, "", "vod.health", 16).lower()
+    return text if text in ("ok", "down") else "unchecked"
 MAX_PACKAGE_SOURCES = 20
 MAX_PACKAGE_ID_LEN = 64
 MAX_PACKAGE_NAME_LEN = 64
@@ -210,6 +220,7 @@ _PACKAGE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,%d}$" % MAX_PACKAGE_ID_LEN)
 LIBRARY_SCHEMA_VERSION = 1
 MAX_LIBRARY_SOURCES = 30
 MAX_VOD_SOURCES = 20
+MAX_MANUAL_SEED_URLS = 50
 MAX_VOD_SITES = 500
 MAX_VOD_SITES_PER_SOURCE = 200
 MAX_VOD_PARSES = 20
@@ -1238,6 +1249,10 @@ def _inline_vod_sources(raw: Any, warnings: list[str]) -> list[dict]:
             "spiderMd5": _str(entry.get("spiderMd5"), parsed_md5, "vod.sources.spiderMd5", 64),
             "spiderFlavor": _vod_flavor(entry.get("spiderFlavor")),
             "mode": _vod_source_mode(entry.get("mode")),
+            "health": _vod_health(entry.get("health")),
+            "failCount": _lenient_int(entry.get("failCount"), 0, 0, 9999),
+            "lastCheckAt": _str(entry.get("lastCheckAt"), "", "vod.sources.lastCheckAt", 40),
+            "lastOkAt": _str(entry.get("lastOkAt"), "", "vod.sources.lastOkAt", 40),
         })
     if len(raw) > MAX_VOD_SOURCES:
         warnings.append("vod.sources: 超过 %d 个上限，已截断" % MAX_VOD_SOURCES)
@@ -1274,6 +1289,9 @@ def _inline_vod_sites(raw: Any, warnings: list[str]) -> list[dict]:
             "type": _lenient_int(entry.get("type"), 0, 0, 4),
             "searchable": _lenient_int(entry.get("searchable"), 0, 0, 2),
             "quickSearch": _lenient_int(entry.get("quickSearch"), 0, 0, 2),
+            "health": _vod_health(entry.get("health")),
+            "failCount": _lenient_int(entry.get("failCount"), 0, 0, 9999),
+            "lastCheckAt": _str(entry.get("lastCheckAt"), "", "vod.sites.lastCheckAt", 40),
         })
     if len(raw) > MAX_VOD_SITES:
         warnings.append("vod.sites: 超过 %d 个上限，已截断" % MAX_VOD_SITES)
@@ -1636,7 +1654,18 @@ def _normalize_library_iptv(part: Any, warnings: list[str]) -> dict:
 
 def _normalize_library_vod(part: Any, warnings: list[str]) -> dict:
     raw = _library_object(part, "library.vod")
-    out: dict = {"sources": [], "sites": [], "parses": [], "defaultSiteId": ""}
+    out: dict = {"sources": [], "sites": [], "parses": [], "manualSeedUrls": [],
+                 "defaultSiteId": ""}
+
+    # 手工收集的候选接口：采集器下次运行时会把它们和自动发现的目录条目一起抓取。
+    # 只存地址，不直接下发给终端，避免未验证的站点影响正在播放的设备。
+    raw_seeds = _string_array(raw.get("manualSeedUrls"), "library.vod.manualSeedUrls",
+                              MAX_MANUAL_SEED_URLS)
+    if raw_seeds is not None:
+        if len(raw["manualSeedUrls"]) > MAX_MANUAL_SEED_URLS:
+            warnings.append("library.vod.manualSeedUrls: 超过 %d 个上限，已截断"
+                            % MAX_MANUAL_SEED_URLS)
+        out["manualSeedUrls"] = [url for url in raw_seeds if _URL_RE.match(url)]
 
     raw_sources = raw.get("sources")
     if raw_sources is not None:
@@ -1674,6 +1703,12 @@ def _normalize_library_vod(part: Any, warnings: list[str]) -> dict:
                 # 先原样收下，站点解析完再校验归属（站点可能已被白名单裁掉）。
                 "defaultSiteId": _str(item.get("defaultSiteId"), "",
                                       "library.vod.sources.defaultSiteId", 96),
+                "health": _vod_health(item.get("health")),
+                "failCount": _lenient_int(item.get("failCount"), 0, 0, 9999),
+                "lastCheckAt": _str(item.get("lastCheckAt"), "",
+                                    "library.vod.sources.lastCheckAt", 40),
+                "lastOkAt": _str(item.get("lastOkAt"), "",
+                                 "library.vod.sources.lastOkAt", 40),
             })
 
     raw_sites = raw.get("sites")
@@ -1728,6 +1763,10 @@ def _normalize_library_vod(part: Any, warnings: list[str]) -> dict:
                 "searchable": _lenient_int(item.get("searchable"), 0, 0, 2),
                 "quickSearch": _lenient_int(item.get("quickSearch"), 0, 0, 2),
                 "note": _str(item.get("note"), "", "library.vod.sites.note", 200),
+                "health": _vod_health(item.get("health")),
+                "failCount": _lenient_int(item.get("failCount"), 0, 0, 9999),
+                "lastCheckAt": _str(item.get("lastCheckAt"), "",
+                                    "library.vod.sites.lastCheckAt", 40),
             })
     # 线路默认站点：必须是这条线路自己的站点。留一个悬空引用的话，终端
     # 切到该线路会去开一个不存在的站点，表现成整条线路空白。
@@ -1862,7 +1901,8 @@ def empty_library() -> dict:
         "revision": 0,
         "updatedAt": "",
         "iptv": {"sources": [], "packages": [], "epgUrl": ""},
-        "vod": {"sources": [], "sites": [], "parses": [], "defaultSiteId": ""},
+        "vod": {"sources": [], "sites": [], "parses": [], "manualSeedUrls": [],
+                "defaultSiteId": ""},
         # 在线更新版本：与 IPTV 源、TVBox 源并列的第三类资源。
         # 套餐里选定一条后展开写入设备文档的 sections.update（版本号 + 按架构直链），
         # 终端据此判定「有新版本」并直接从该地址下载。

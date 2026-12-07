@@ -798,7 +798,8 @@ class LibraryModelTests(unittest.TestCase):
         self.assertEqual(library["updatedAt"], "")
         self.assertEqual(library["iptv"], {"sources": [], "packages": [], "epgUrl": ""})
         self.assertEqual(library["vod"],
-                         {"sources": [], "sites": [], "parses": [], "defaultSiteId": ""})
+                         {"sources": [], "sites": [], "parses": [], "manualSeedUrls": [],
+                          "defaultSiteId": ""})
 
     def test_library_non_object_rejected(self):
         for bad in ("x", 1, [], None):
@@ -1438,6 +1439,44 @@ class ExpandPanMirrorTests(unittest.TestCase):
         self.assertIn("NewWxovFw_preferences.xml", files)
         # v3.0.67 客户端只认 prefsFile/entries，仍指第一个目标，不能让老终端改文件。
         self.assertEqual(out["pan"]["prefsFile"], "NewWxovFw_preferences.xml")
+
+
+class ManualSeedTests(unittest.TestCase):
+    def test_manual_seed_urls_survive_normalization(self):
+        library, warnings = normalize_library({"vod": {
+            "manualSeedUrls": ["https://a.example.com/x.json", "ftp://bad", "not-a-url"],
+        }})
+        self.assertEqual(library["vod"]["manualSeedUrls"], ["https://a.example.com/x.json"])
+        self.assertEqual(warnings, [])
+
+    def test_empty_library_has_manual_seed_field(self):
+        self.assertEqual(empty_library()["vod"]["manualSeedUrls"], [])
+
+
+class VodHealthTests(unittest.TestCase):
+    def test_health_fields_survive_library_normalization(self):
+        library, warnings = normalize_library({"vod": {
+            "sources": [{"id": "vs_abc12345", "url": "https://example.com/tv.json",
+                         "health": "down", "failCount": 2,
+                         "lastCheckAt": "2026-12-07T00:00:00Z",
+                         "lastOkAt": "2026-12-06T00:00:00Z"}],
+            "sites": [{"sourceId": "vs_abc12345", "key": "a", "api": "https://a.example.com",
+                       "health": "ok", "failCount": 0,
+                       "lastCheckAt": "2026-12-07T00:00:00Z"}],
+        }})
+        self.assertEqual(warnings, [])
+        self.assertEqual(library["vod"]["sources"][0]["health"], "down")
+        self.assertEqual(library["vod"]["sources"][0]["failCount"], 2)
+        self.assertEqual(library["vod"]["sites"][0]["health"], "ok")
+        self.assertEqual(library["vod"]["sites"][0]["lastCheckAt"], "2026-12-07T00:00:00Z")
+
+    def test_unknown_health_defaults_to_unchecked(self):
+        library, _ = normalize_library({"vod": {
+            "sources": [{"id": "vs_abc12345", "url": "https://example.com/tv.json",
+                         "health": "whatever"}],
+        }})
+        self.assertEqual(library["vod"]["sources"][0]["health"], "unchecked")
+        self.assertEqual(library["vod"]["sources"][0]["failCount"], 0)
 
 
 if __name__ == "__main__":

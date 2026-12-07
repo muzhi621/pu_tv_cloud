@@ -1873,6 +1873,17 @@ const VOD_HEAD = '<h2>TVBox 源 · 站点库</h2>'
   + '站点随源一起入库。点源列表里的「<b>查看站点</b>」展开该源下的站点、设默认站点；'
   + '再到「套餐管理 → TVBox 站点下发」给套餐 / 终端勾选整源或单个站点。</p>';
 
+/** 有效性检测状态；unchecked 是老数据的默认值，不把它误报成失效。 */
+function vodHealthBadge(item) {
+  const status = String((item && item.health) || 'unchecked');
+  if (status === 'ok') return '<span class="badge ok" title="最近检测可用">有效</span>';
+  if (status === 'down') {
+    return '<span class="badge warn" title="连续 '
+      + esc(String((item && item.failCount) || 0)) + ' 次检测失败">失效</span>';
+  }
+  return '<span class="badge off" title="还没有跑过有效性检测">未检测</span>';
+}
+
 function renderVodLibrary() {
   if (state.libraryState === 'unsupported') return VOD_HEAD + libraryUnsupportedHtml();
   if (!state.library) {
@@ -1897,7 +1908,9 @@ function renderVodLibrary() {
       + '" value="' + esc(src.name || '') + '" title="改个名字，用来区分不同的订阅源">'
       + (needJar && !src.jar
         ? '<br><span class="badge off">缺 jar</span>'
-        : '') + '</td>'
+        : '')
+      + (String(src.note || '').startsWith('AUTO:')
+        ? '<br><span class="badge off">自动采集</span>' : '') + '</td>'
       + '<td><code title="' + esc(src.url || '') + '">' + esc(src.url || '—') + '</code></td>'
       + '<td><select class="lib-input" data-lib-input="vod-source-mode" data-id="' + esc(src.id) + '">'
       + '<option value="parsed"' + (src.mode === 'url' ? '' : ' selected')
@@ -1913,11 +1926,12 @@ function renderVodLibrary() {
         + ' 个 csp_</span>' : '')
       + '<br><button class="tiny' + (open ? ' primary' : '') + '" data-lib="toggle-vod-sites"'
       + ' data-id="' + esc(src.id) + '">' + (open ? '收起站点' : '查看站点') + '</button></td>'
+      + '<td>' + vodHealthBadge(src) + '</td>'
       + '<td><span class="meta">' + esc(formatWhen(src.addedAt)) + '</span></td>'
       + '<td><button class="tiny danger" data-lib="delete-vod-source" data-id="' + esc(src.id)
       + '">删除</button></td></tr>'
       + (open
-        ? '<tr class="lib-expand-row"><td colspan="7">'
+        ? '<tr class="lib-expand-row"><td colspan="8">'
           + vodSiteBlock(src, own) + '</td></tr>'
         : '');
   }).join('');
@@ -1926,6 +1940,8 @@ function renderVodLibrary() {
 
   return VOD_HEAD
     + libraryToolbar(doc)
+    + '<h3>自动采集与手工补充</h3>'
+    + vodCollectBlock(doc)
 
     + '<h3>添加源</h3>'
     + '<div class="toolbar">'
@@ -1965,7 +1981,7 @@ function renderVodLibrary() {
     + '改完记得点「保存资源库」，终端下次同步即生效。</p>'
     + (sources.length
       ? '<table class="device-table lib-table"><thead><tr><th>名称</th><th>配置 URL</th>'
-        + '<th>下发模式</th><th>spider jar</th><th>站点数</th><th>添加时间</th><th></th></tr></thead>'
+        + '<th>下发模式</th><th>spider jar</th><th>站点数</th><th>有效性</th><th>添加时间</th><th></th></tr></thead>'
         + '<tbody>' + sourceRows + '</tbody></table>'
       : '<p class="muted">还没有 TVBox 源，先在上面添加。</p>')
     + '<h3>jx 解析接口（' + arr(doc.vod.parses).length + '）</h3>'
@@ -2003,6 +2019,7 @@ function vodSiteBlock(src, own) {
     const isDefault = srcDefault === site.id;
     return '<div class="lib-site-row"><code>' + esc(site.key) + '</code>'
       + '<span class="lib-site-name">' + esc(site.name || site.key) + '</span>'
+      + vodHealthBadge(site)
       + '<code class="lib-site-api" title="' + esc(site.api || '') + '">' + esc(site.api || '')
       + '</code>'
       + '<input class="lib-input" data-lib-input="site-ext" data-id="' + esc(site.id)
@@ -3490,6 +3507,8 @@ const MAX_VOD_SITES_PER_SOURCE = 200;
 const MAX_VOD_PARSES = 20;
 const MAX_VOD_SITES = 500;
 const MAX_VOD_SOURCES = 20;
+/** 与 contract.js / schema.py 对齐。 */
+const MAX_MANUAL_SEED_URLS = 50;
 const MAX_IPTV_PACKAGES = 12;
 /** 与 contract.js / schema.py 的 MAX_IPTV_GROUPS、MAX_GROUP_CHANNELS 对齐。 */
 const MAX_IPTV_GROUPS = 24;
@@ -4878,6 +4897,47 @@ function notifyFormHtml(form) {
     + '</div></div>';
 }
 
+/**
+ * TVBox 源页里的自动采集区块：目录发现 + 手工补充都在这里汇合。
+ * 真正的抓取在仓库侧定时任务里，云端 Edge Function 不爬第三方站点。
+ */
+function vodCollectBlock() {
+  const links = [
+    ['zoo.ink · TvBox 资源导航', 'https://zoo.ink/tvbox.html', '软件 / 接口 / 资源站点导航'],
+    ['江江TVBox · 接口合集', 'https://tv.xn--9swa.com/api.php', '单仓 / 多仓 / 直播 / Emby 接口目录'],
+  ];
+  const rows = links.map((entry) => '<div class="lib-row">'
+    + '<a class="lib-name" href="' + esc(entry[1]) + '" target="_blank" rel="noopener noreferrer">'
+    + esc(entry[0]) + '</a>'
+    + '<span class="lib-src">' + esc(entry[1]) + '</span>'
+    + '<span class="meta">' + esc(entry[2]) + '</span></div>').join('');
+  const vod = (state.library && state.library.vod) || {};
+  const allSources = arr(vod.sources);
+  const autoCount = allSources.filter((src) => String(src.note || '').startsWith('AUTO:')).length;
+  const checked = allSources.map((src) => String(src.lastCheckAt || ''))
+    .filter(Boolean).sort().pop() || '';
+  const seeds = arr(vod.manualSeedUrls).join('\n');
+  return '<p class="hint">采集器抓取的是别人整理好的 TVBox 配置 JSON，'
+    + '不是直接去爬采集站的 CMS 原始接口——那些站点本身就是内容源，'
+    + '无法靠「再采一遍」避免失效。校验后合并进下面的源列表；'
+    + '你在这里改过的名称、模式、jar 和默认站点不会被下一次采集覆盖。</p>'
+    + '<div class="lib-list">' + rows + '</div>'
+    + '<p class="hint">发现的新接口粘在下面，每行一个配置地址。保存后会被下一次采集一起抓取；'
+    + '未验证的地址不会直接下发给终端。手工添加源请用下面的「添加源」。</p>'
+    + '<textarea id="collectManualSeeds" rows="4" data-lib-input="manual-seeds" '
+    + 'style="width:100%;font-family:monospace" placeholder="https://example.com/tv.json">'
+    + esc(seeds) + '</textarea>'
+    + '<div class="toolbar" style="margin-top:8px">'
+    + '<button class="ghost" data-lib="save-library">保存手工站点</button></div>'
+    + '<p class="meta">最多 ' + MAX_MANUAL_SEED_URLS + ' 条，仅 http(s) 地址会被采集器接受。'
+    + '自动采集源 ' + autoCount + ' 条；最近检测：' + esc(formatWhen(checked)) + '。</p>'
+    + '<p class="meta">运行方式：仓库 <code>.github/workflows/collect-tvbox.yml</code> '
+    + '每日 14:17 / 02:17（北京时间）采集并检测有效性；也可在 GitHub Actions 手动触发。'
+    + '本地执行 <code>python scripts/collect_tvbox_sources.py</code>，'
+    + '检测加 <code>--check</code>。健康状态连续两次失败才标「失效」，'
+    + '终端打开影音时会优先选有效站点，失败后自动尝试下一个。</p>';
+}
+
 function renderNotify() {
   const notify = state.notify;
   if (state.notifyState === 'error' || state.notifyState === 'unsupported') {
@@ -5270,6 +5330,12 @@ function onPanAction(button) {
   if (!state.library) return;
   if (kind === 'append-target') { state.libAppendTo = target.value; return; }
   if (kind === 'epg-url') { state.library.iptv.epgUrl = target.value.trim().slice(0, 500); markLibraryDirty(); return; }
+  if (kind === 'manual-seeds') {
+    state.library.vod.manualSeedUrls = target.value.split(/\r?\n/)
+      .map((line) => line.trim()).filter(Boolean).slice(0, MAX_MANUAL_SEED_URLS);
+    markLibraryDirty();
+    return;
+  }
   if (kind === 'vod-parses') {
     // 输入过程中可能是半截 JSON，不重绘也不弹错；保存时由服务端合约做最终校验。
     try {
@@ -5373,8 +5439,7 @@ function renderPanel() {
     iptv: renderIptvDispatch, 'iptv-lib': renderIptvLibrary,
     'iptv-plan': renderIptvPlans,
     'vod-lib': renderVodLibrary, 'update-lib': renderUpdateLibrary,
-    'pan-lib': renderPanLibrary,
-    devices: renderDevices, notify: renderNotify };
+    'pan-lib': renderPanLibrary, devices: renderDevices, notify: renderNotify };
   const renderer = renderers[state.activeTab] || renderBundles;
   $('panel').innerHTML = renderer();
 }
@@ -6431,6 +6496,7 @@ function onFieldChange(target) {
 function onAction(button) {
   const action = button.dataset.action;
   if (action === 'goto-devices') { state.activeTab = 'devices'; render(); return; }
+  if (action === 'goto-vod-lib') { state.activeTab = 'vod-lib'; render(); return; }
   if (action === 'menu-up' || action === 'menu-down') {
     const list = state.doc.sections.navigation.railMenuIds;
     const index = list.indexOf(button.dataset.id);

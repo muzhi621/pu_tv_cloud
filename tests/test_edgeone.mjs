@@ -1803,7 +1803,9 @@ test('资源库 API 与设备引用：写入、409、懒触发生效与锁定隔
     const data = await json(res);
     assert.equal(data.revision, 0);
     assert.deepEqual(data.iptv, { sources: [], packages: [], epgUrl: '' });
-    assert.deepEqual(data.vod, { sources: [], sites: [], parses: [], defaultSiteId: '' });
+    assert.deepEqual(data.vod, {
+      sources: [], sites: [], parses: [], manualSeedUrls: [], defaultSiteId: '',
+    });
 
     const denied = await libraryGet(ctx('GET', '/api/library', {
       env: { CONFIG_READ_TOKEN: 'read-secret' },
@@ -4120,4 +4122,33 @@ test('UC 网盘：可校验但不出现在扫码入口', async (t) => {
     const res = await validatePanCookie('aliyun', 'x');
     assert.equal(res.unsupported, true);
   });
+});
+
+test('有效性检测状态随展开下发，未知值回退 unchecked', () => {
+  const [library] = normalizeLibrary({
+    vod: {
+      sources: [{ id: 'vs_abc12345', url: 'https://example.com/tv.json',
+        health: 'down', failCount: 2, lastCheckAt: '2026-12-07T00:00:00Z' }],
+      sites: [{ sourceId: 'vs_abc12345', key: 'a', name: 'A', api: 'https://a.example.com',
+        health: 'ok', failCount: 0 }],
+    },
+  });
+  assert.equal(library.vod.sources[0].health, 'down');
+  assert.equal(library.vod.sites[0].health, 'ok');
+  const sections = { vod: { managed: true, sourceIds: ['vs_abc12345'] } };
+  const expanded = expandVodSites(sections, library);
+  assert.equal(expanded.vod.sources[0].health, 'down');
+  assert.equal(expanded.vod.sites[0].health, 'ok');
+  const [, warnings] = normalizeLibrary({ vod: {
+    sources: [{ id: 'vs_abc12345', url: 'https://x.example.com/tv.json', health: 'bogus' }],
+  } });
+  assert.deepEqual(warnings, []);
+});
+
+test('手工收集的站点地址随资源库保留，非法协议被过滤', () => {
+  const [library] = normalizeLibrary({
+    vod: { manualSeedUrls: ['https://a.example.com/x.json', 'ftp://bad', 'not-a-url'] },
+  });
+  assert.deepEqual(library.vod.manualSeedUrls, ['https://a.example.com/x.json']);
+  assert.deepEqual(emptyLibrary().vod.manualSeedUrls, []);
 });
