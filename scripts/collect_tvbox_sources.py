@@ -40,9 +40,9 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from cloud.schema import (  # noqa: E402
-    MAX_VOD_SITES,
+    MAX_LIBRARY_VOD_SITES,
+    MAX_LIBRARY_VOD_SOURCES,
     MAX_VOD_SITES_PER_SOURCE,
-    MAX_VOD_SOURCES,
     normalize_library,
     parse_spider_field,
     resolve_vod_asset,
@@ -59,6 +59,10 @@ HEALTH_FAIL_THRESHOLD = 2
 # 每轮最多探测多少个站点接口：csp_ 站点要在终端靠 jar 反射，云端探不了。
 DEFAULT_MAX_PROBE_SITES = 80
 HEALTH_WORKERS = 8
+# 采集 240 个目录接口若串行会把定时任务拖到几十分钟；并发抓取、串行落库。
+COLLECT_WORKERS = 12
+# 单个接口的失败说明写进源备注，编辑器列表里能直接看到为什么没站点。
+FAIL_NOTE_MAX = 120
 _KEEP_SOURCE_FIELDS = ("name", "mode", "jar", "health", "failCount",
                        "lastCheckAt", "lastOkAt", "defaultSiteId")
 _KEEP_SITE_FIELDS = ("health", "failCount", "lastCheckAt")
@@ -256,9 +260,14 @@ def _site_id(source_id: str, key: str) -> str:
     return candidate if _SITE_ID_RE.match(candidate) else f"{source_id}:site"
 
 
-def build_library(configs: list[dict], max_sources: int = MAX_VOD_SOURCES,
-                  max_sites: int = MAX_VOD_SITES) -> dict:
-    """采集结果 → 符合契约的 library.vod 片段。"""
+def build_library(configs: list[dict], max_sources: int = MAX_LIBRARY_VOD_SOURCES,
+                  max_sites: int = MAX_LIBRARY_VOD_SITES) -> dict:
+    """接口清单 → 符合契约的 library.vod 片段。
+
+    每个单仓接口都生成一条源：抓到站点的带站点，抓不到的（风控盾 / 返回图片 /
+    超时 / 非法配置）也保留接口地址与名称，在 note 里写明原因。这样编辑器源
+    列表能看到导航站里的全部接口，而不是只剩恰好解析成功的那几条。
+    """
     sources: list[dict] = []
     sites: list[dict] = []
     seen_sources: set[str] = set()
@@ -273,6 +282,11 @@ def build_library(configs: list[dict], max_sources: int = MAX_VOD_SOURCES,
         if source_id in seen_sources or len(sources) >= max_sources:
             continue
         seen_sources.add(source_id)
+        # 失败原因进备注（以 AUTO: 开头，合并时仍按自动源管理）；
+        # health 不预置 down——单次网络抖动不该让终端跳过，留给 --check 的两次阈值判定。
+        failure = str(cfg.get("error") or "").strip()
+        note = (f"{AUTO_MARK}抓取失败：{failure[:FAIL_NOTE_MAX]}（{now}）" if failure
+                else f"{AUTO_MARK}自动采集 {now}")
         sources.append({
             "id": source_id,
             "name": (cfg.get("name") or urllib.parse.urlparse(url).hostname or "自动采集")[:64],
@@ -283,7 +297,7 @@ def build_library(configs: list[dict], max_sources: int = MAX_VOD_SOURCES,
             "mode": "parsed",
             "siteCount": 0,
             "addedAt": now,
-            "note": f"{AUTO_MARK}自动采集 {now}",
+            "note": note,
         })
         for site in cfg.get("sites") or []:
             if len(sites) >= max_sites:
@@ -346,8 +360,8 @@ def merge_library(existing: dict, collected: dict) -> dict:
             if field in old and old[field] not in ("", None):
                 site[field] = old[field]
 
-    result["vod"]["sources"] = (kept_sources + collected["sources"])[:MAX_VOD_SOURCES]
-    result["vod"]["sites"] = (kept_sites + collected["sites"])[:MAX_VOD_SITES]
+    result["vod"]["sources"] = (kept_sources + collected["sources"])[:MAX_LIBRARY_VOD_SOURCES]
+    result["vod"]["sites"] = (kept_sites + collected["sites"])[:MAX_LIBRARY_VOD_SITES]
     if result["vod"].get("defaultSiteId") not in {item["id"] for item in result["vod"]["sites"]}:
         result["vod"]["defaultSiteId"] = ""
     return result
@@ -392,47 +406,105 @@ def default_fetch(timeout: float = 15.0, insecure: bool = False) -> Fetcher:
 
 
 def collect(fetch: Fetcher, use_jiang: bool = True, use_zoo: bool = True,
-            extra: list[str] | None = None, max_configs: int = 120) -> dict:
-    """完整采集流程；fetch 可注入以便离线测试。"""
+            extra: list[str] | None = None, max_configs: int = MAX_LIBRARY_VOD_SOURCES,
+            workers: int = COLLECT_WORKERS) -> dict:
+    """完整采集流程；fetch 可注入以便离线测试。
+
+    每个单仓接口都占一条源记录：解析成功的展开站点，失败的保留地址 + 原因。
+    """
     seeds, errors = discover_seeds(fetch, use_jiang, use_zoo, extra)
-    configs: list[dict] = []
-    seen_config_urls: set[str] = set()
+    # 同一 URL 只留一条（子配置会二次入队，这里按 URL 建槽位避免重复）。
+    slots: dict[str, dict] = {}
+    for name, url in seeds:
+        slots.setdefault(url, {"name": name, "url": url, "sites": [], "error": "",
+                               "tried": False})
+
     queue = list(seeds)
     depth = 0
-
-    while queue and depth < 2 and len(seen_config_urls) < max_configs:
+    fetched = 0
+    while queue and depth < 2 and fetched < max_configs:
         batch, queue = queue, []
         for name, url in batch:
-            if url in seen_config_urls or len(seen_config_urls) >= max_configs:
+            if _URL_RE.match(url):
+                slots.setdefault(url, {"name": name, "url": url, "sites": [],
+                                       "error": "", "tried": False})
+        pending = [(name, url) for name, url in batch
+                   if _URL_RE.match(url) and not slots[url]["sites"]
+                   and not slots[url]["tried"]][:max_configs - fetched]
+        for _, url in pending:
+            slots[url]["tried"] = True
+        fetched += len(pending)
+        # 并发抓，结果再按 seeds 原序落库，保证报告稳定可比对。
+        results: dict[str, tuple[list[dict], str, str, list[str]]] = {}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+            futures = {pool.submit(_fetch_configs, fetch, name, url): url
+                       for name, url in pending}
+            for future in concurrent.futures.as_completed(futures):
+                url = futures[future]
+                try:
+                    results[url] = future.result()
+                except Exception as exc:  # 线程里没兜住的情况也不能丢整轮
+                    results[url] = ([], "", str(exc)[:FAIL_NOTE_MAX], [])
+
+        for name, url in batch:
+            if url not in results:
                 continue
-            seen_config_urls.add(url)
-            try:
-                value = parse_config_text(fetch(url))
-                if value is None:
-                    errors.append(f"{url}: 不是合法 TVBox 配置")
-                    continue
-                found = extract_configs(value, url)
-                for cfg in found:
-                    cfg["name"] = cfg.get("name") or name
-                    configs.append(cfg)
-                    queue.extend((("", child) for child in cfg.get("child_urls") or []
-                                  if _URL_RE.match(child)))
-            except Exception as exc:
-                errors.append(f"{url}: {exc}")
+            found, used_name, error, children = results[url]
+            slot = slots[url]
+            if used_name and not slot["name"]:
+                slot["name"] = used_name
+            slot["sites"].extend(found)
+            if error:
+                slot["error"] = error
+                errors.append(f"{url}: {error}")
+            queue.extend((("", child) for child in children
+                          if _URL_RE.match(child) and child not in slots))
         depth += 1
 
+    configs = []
+    for slot in slots.values():
+        item = {k: v for k, v in slot.items() if k != "tried"}
+        # 超过本轮抓取额度的接口仍保留为源，但要标明「未抓取」，不能伪装成
+        # 抓取失败，也不能让人误以为它本来就没有站点。
+        if not slot["tried"] and not slot["sites"] and not slot["error"]:
+            item["error"] = "未在本轮抓取额度内，下次采集会补抓"
+        configs.append(item)
     vod = build_library(configs)
     library, warnings = normalize_library({"vod": vod})
+    ok_count = sum(1 for cfg in configs if cfg["sites"])
     return {
         "generatedAt": datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
         "stats": {
-            "seeds": len(seeds), "configs": len(configs),
+            "seeds": len(seeds), "interfaces": len(configs), "ok": ok_count,
+            "failed": len(configs) - ok_count,
             "sources": len(library["vod"]["sources"]), "sites": len(library["vod"]["sites"]),
         },
         "errors": errors[:80],
         "warnings": warnings[:80],
         "vod": library["vod"],
     }
+
+
+def _fetch_configs(fetch: Fetcher, name: str, url: str
+                   ) -> tuple[list[dict], str, str, list[str]]:
+    """抓单个接口 → (站点, 配置名, 失败原因, 子配置地址)。线程内不外抛异常。"""
+    try:
+        value = parse_config_text(fetch(url))
+        if value is None:
+            return [], "", "不是合法 TVBox 配置（可能返回图片 / 风控页）", []
+        found = extract_configs(value, url)
+        sites: list[dict] = []
+        children: list[str] = []
+        cfg_name = ""
+        for cfg in found:
+            cfg_name = cfg_name or cfg.get("name") or ""
+            sites.extend(cfg.get("sites") or [])
+            children.extend(cfg.get("child_urls") or [])
+        if not sites:
+            return [], cfg_name, "配置里没有可用站点", children
+        return sites, cfg_name or name, "", children
+    except Exception as exc:
+        return [], "", str(exc)[:FAIL_NOTE_MAX], []
 
 
 def probe_source(url: str, fetch: Fetcher) -> tuple[bool, str]:
@@ -595,7 +667,8 @@ def main() -> int:
     parser.add_argument("--seed", action="append", default=[], help="额外配置地址，可重复")
     parser.add_argument("--no-jiang", action="store_true")
     parser.add_argument("--no-zoo", action="store_true")
-    parser.add_argument("--max-configs", type=int, default=120)
+    parser.add_argument("--max-configs", type=int, default=MAX_LIBRARY_VOD_SOURCES,
+                        help="本轮最多抓取多少个接口（默认覆盖资源库全部源）")
     parser.add_argument("--timeout", type=float, default=15.0)
     parser.add_argument("--insecure", action="store_true",
                         help="仅本地调试：跳过 TLS 校验（代理自签 CA 场景）；CI 不要用")

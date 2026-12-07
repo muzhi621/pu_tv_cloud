@@ -1910,7 +1910,10 @@ function renderVodLibrary() {
         ? '<br><span class="badge off">缺 jar</span>'
         : '')
       + (String(src.note || '').startsWith('AUTO:')
-        ? '<br><span class="badge off">自动采集</span>' : '') + '</td>'
+        ? '<br><span class="badge off">自动采集</span>' : '')
+      + (String(src.note || '').startsWith('AUTO:抓取失败')
+        ? '<br><span class="meta" title="' + esc(src.note || '')
+          + '">' + esc(String(src.note || '').slice(5, 45)) + '</span>' : '') + '</td>'
       + '<td><code title="' + esc(src.url || '') + '">' + esc(src.url || '—') + '</code></td>'
       + '<td><select class="lib-input" data-lib-input="vod-source-mode" data-id="' + esc(src.id) + '">'
       + '<option value="parsed"' + (src.mode === 'url' ? '' : ' selected')
@@ -3507,6 +3510,9 @@ const MAX_VOD_SITES_PER_SOURCE = 200;
 const MAX_VOD_PARSES = 20;
 const MAX_VOD_SITES = 500;
 const MAX_VOD_SOURCES = 20;
+// 资源库是站点池，容量独立于下发层（见 contract.js / schema.py）。
+const MAX_LIBRARY_VOD_SOURCES = 250;
+const MAX_LIBRARY_VOD_SITES = 2000;
 /** 与 contract.js / schema.py 对齐。 */
 const MAX_MANUAL_SEED_URLS = 50;
 const MAX_IPTV_PACKAGES = 12;
@@ -3587,8 +3593,8 @@ function prepareVodSourceSlot(url) {
       .filter((src) => src.id !== existing.id);
     state.library.vod.sites = arr(state.library.vod.sites)
       .filter((site) => site.sourceId !== existing.id);
-  } else if (arr(state.library.vod.sources).length >= MAX_VOD_SOURCES) {
-    message('资源库最多 ' + MAX_VOD_SOURCES + ' 个 TVBox 源，请先删除不用的源。', 'err');
+  } else if (arr(state.library.vod.sources).length >= MAX_LIBRARY_VOD_SOURCES) {
+    message('资源库最多 ' + MAX_LIBRARY_VOD_SOURCES + ' 个 TVBox 源，请先删除不用的源。', 'err');
     return false;
   }
   return true;
@@ -3737,8 +3743,8 @@ async function addVodSource() {
       return;
     }
     if (!prepareVodSourceSlot(url)) return;
-    const room = MAX_VOD_SITES - arr(state.library.vod.sites).length;
-    if (room <= 0) { message('资源库站点已达 ' + MAX_VOD_SITES + ' 条上限，请先删除不用的源。', 'err'); return; }
+    const room = MAX_LIBRARY_VOD_SITES - arr(state.library.vod.sites).length;
+    if (room <= 0) { message('资源库站点已达 ' + MAX_LIBRARY_VOD_SITES + ' 条上限，请先删除不用的源。', 'err'); return; }
     let dropped = 0;
     if (sites.length > room) { dropped = sites.length - room; sites = sites.slice(0, room); }
     const name = (readLibInput('tvbox-name').trim() || names[0]
@@ -3762,7 +3768,7 @@ async function addVodSource() {
       + (needJar && !spiderJar ? '，有 ' + needJar + ' 个 csp_ 站点会缺 jar' : '')
       + (skipped ? '，跳过 ' + skipped + ' 条（api 非法 / key 缺失或重复 / 超出单源 '
         + MAX_VOD_SITES_PER_SOURCE + ' 条上限）' : '')
-      + (dropped ? '，超出资源库 ' + MAX_VOD_SITES + ' 条上限丢弃 ' + dropped + ' 条' : '')
+      + (dropped ? '，超出资源库 ' + MAX_LIBRARY_VOD_SITES + ' 条上限丢弃 ' + dropped + ' 条' : '')
       + (subFailed ? '，子配置抓取失败 ' + subFailed + ' 个' : '')
       + '。记得点「保存资源库」。';
     // 名称用过就清掉：下一个源重新起名，不会误带上一批的订阅名。

@@ -1608,7 +1608,7 @@ test('资源库文档模型：id 规则、上限与协议校验', async (t) => {
     assert.ok(warnings.some((line) => line.includes('非法订阅地址')));
   });
 
-  await t.test('超上限截断：源 30 / 套餐 12 / 频道总量 5000 / vod 源 20 / 站点 500', () => {
+  await t.test('超上限截断：源 30 / 套餐 12 / 频道总量 5000 / 库源 250 / 站点 500', () => {
     const sources = Array.from({ length: 31 }, (_, i) => ({
       id: `s_${String(i).padStart(8, '0')}`, url: `https://example.com/${i}.m3u`,
     }));
@@ -1624,22 +1624,24 @@ test('资源库文档模型：id 规则、上限与协议校验', async (t) => {
     assert.equal(pkgs.iptv.packages.length, 12);
     assert.ok(pkgWarnings.some((line) => line.includes('超过 12 个上限')));
 
-    const vodSources = Array.from({ length: 21 }, (_, i) => ({
+    // 资源库源上限独立于下发层的 20：要能装下导航站发现的几十个单仓接口。
+    const vodSources = Array.from({ length: 255 }, (_, i) => ({
       id: `vs_${String(i).padStart(8, '0')}`, url: `http://api.example.com/${i}.xml`,
     }));
     const [vod, vodWarnings] = normalizeLibrary({ vod: { sources: vodSources } });
-    assert.equal(vod.vod.sources.length, 20);
-    assert.ok(vodWarnings.some((line) => line.includes('超过 20 个上限')));
+    assert.equal(vod.vod.sources.length, 250);
+    assert.ok(vodWarnings.some((line) => line.includes('超过 250 个上限')));
 
-    const siteSources = ['vs_00000000', 'vs_00000001', 'vs_00000002'];
-    const sites = Array.from({ length: 501 }, (_, i) => ({
+    // 库站点上限同样独立于下发层的 500：20 个源避开单源 200 上限，验证 2000 截断。
+    const siteSources = Array.from({ length: 20 }, (_, i) => `vs_${String(i).padStart(8, '0')}`);
+    const sites = Array.from({ length: 2005 }, (_, i) => ({
       sourceId: siteSources[i % siteSources.length], key: `k${i}`, name: `站点${i}`, api: 'csp_TEST',
     }));
     const [siteLib, siteWarnings] = normalizeLibrary({
       vod: { sources: siteSources.map((id) => ({ id, url: `http://api.example.com/${id}.xml` })), sites },
     });
-    assert.equal(siteLib.vod.sites.length, 500);
-    assert.ok(siteWarnings.some((line) => line.includes('超过 500 个上限')));
+    assert.equal(siteLib.vod.sites.length, 2000);
+    assert.ok(siteWarnings.some((line) => line.includes('超过 2000 个上限')));
 
     // 单源 200 个站点上限
     const perSource = Array.from({ length: 205 }, (_, i) => ({

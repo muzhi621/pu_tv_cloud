@@ -946,11 +946,12 @@ class LibraryModelTests(unittest.TestCase):
         self.assertEqual(len(library["iptv"]["packages"]), 12)
         self.assertTrue(any("12" in item for item in warnings))
 
+        # 资源库源上限独立于下发层的 20，需容纳导航站发现的全部单仓接口。
         vod_sources = [{"id": "vs_%08x" % index, "url": "https://b/%d" % index}
-                       for index in range(25)]
+                       for index in range(255)]
         library, warnings = normalize_library({"vod": {"sources": vod_sources}})
-        self.assertEqual(len(library["vod"]["sources"]), 20)
-        self.assertTrue(any("20" in item for item in warnings))
+        self.assertEqual(len(library["vod"]["sources"]), 250)
+        self.assertTrue(any("250" in item for item in warnings))
 
     def test_library_package_channel_budget_is_5000(self):
         def chans(prefix):

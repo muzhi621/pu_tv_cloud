@@ -223,6 +223,11 @@ MAX_VOD_SOURCES = 20
 MAX_MANUAL_SEED_URLS = 50
 MAX_VOD_SITES = 500
 MAX_VOD_SITES_PER_SOURCE = 200
+# 资源库是「站点池」，要能装下导航站发现的全部单仓接口；下发层的
+# MAX_VOD_SOURCES / MAX_VOD_SITES 仍只控制套餐勾选的数量，两者不能混用。
+# 2000 站点约 400KB（实测 397 站点 83KB），叠加源仍在 900KB 库上限内。
+MAX_LIBRARY_VOD_SOURCES = 250
+MAX_LIBRARY_VOD_SITES = 2000
 MAX_VOD_PARSES = 20
 MAX_LIBRARY_BYTES = MAX_DOCUMENT_BYTES
 MAX_LIBRARY_REVISION = 1_000_000_000
@@ -1671,10 +1676,11 @@ def _normalize_library_vod(part: Any, warnings: list[str]) -> dict:
     if raw_sources is not None:
         if not isinstance(raw_sources, list):
             raise ConfigError("library.vod.sources 必须是数组")
-        if len(raw_sources) > MAX_VOD_SOURCES:
-            warnings.append("library.vod.sources: 超过 %d 个上限，已截断" % MAX_VOD_SOURCES)
+        if len(raw_sources) > MAX_LIBRARY_VOD_SOURCES:
+            warnings.append("library.vod.sources: 超过 %d 个上限，已截断"
+                            % MAX_LIBRARY_VOD_SOURCES)
         taken: set[str] = set()
-        for entry in raw_sources[:MAX_VOD_SOURCES]:
+        for entry in raw_sources[:MAX_LIBRARY_VOD_SOURCES]:
             item = _library_item(entry, "library.vod.sources", warnings)
             if item is None:
                 continue
@@ -1715,12 +1721,13 @@ def _normalize_library_vod(part: Any, warnings: list[str]) -> dict:
     if raw_sites is not None:
         if not isinstance(raw_sites, list):
             raise ConfigError("library.vod.sites 必须是数组")
-        if len(raw_sites) > MAX_VOD_SITES:
-            warnings.append("library.vod.sites: 超过 %d 个上限，已截断" % MAX_VOD_SITES)
+        if len(raw_sites) > MAX_LIBRARY_VOD_SITES:
+            warnings.append("library.vod.sites: 超过 %d 个上限，已截断"
+                            % MAX_LIBRARY_VOD_SITES)
         source_ids = {item["id"] for item in out["sources"]}
         per_source: dict[str, int] = {}
         seen: set[str] = set()
-        for entry in raw_sites[:MAX_VOD_SITES]:
+        for entry in raw_sites[:MAX_LIBRARY_VOD_SITES]:
             item = _library_item(entry, "library.vod.sites", warnings)
             if item is None:
                 continue

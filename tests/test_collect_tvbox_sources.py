@@ -20,6 +20,7 @@ from collect_tvbox_sources import (  # noqa: E402
     extract_configs,
     fetchable_url,
     merge_library,
+    normalize_library,
     parse_config_text,
     strip_json_comments,
 )
@@ -148,6 +149,49 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(report["stats"]["sites"], 1)
         self.assertEqual(report["vod"]["sources"][0]["url"], BASE)
         self.assertEqual(report["vod"]["sites"][0]["api"], "https://api.example.com/vod")
+
+    def test_failed_interface_still_becomes_a_source_with_reason(self):
+        """抓不到的单仓接口（风控盾 / 图片）也要进源列表，并写明原因。"""
+        urls = [
+            "https://a.example.com/tv.json",
+            "https://b.example.com/tv.json",
+        ]
+        jiang = json.dumps({"single": [[name, url] for name, url in
+                                       [("动漫城", urls[0]), ("饭太硬", urls[1])]],
+                            "multi": [], "indexjs": []})
+        good = json.dumps({"sites": [
+            {"key": "a", "name": "A", "api": "https://api.example.com/vod"}]})
+
+        def fetch(url):
+            if url == JIANG_API_URL:
+                return jiang
+            if url == urls[0]:
+                return good
+            raise OSError("返回了图片，抓不到条数")
+
+        report = collect(fetch, use_zoo=False, workers=2)
+        sources = report["vod"]["sources"]
+        self.assertEqual(report["stats"]["interfaces"], 2)
+        self.assertEqual(report["stats"]["ok"], 1)
+        self.assertEqual(report["stats"]["failed"], 1)
+        self.assertEqual(len(sources), 2)
+        by_url = {src["url"]: src for src in sources}
+        self.assertEqual(by_url[urls[0]]["siteCount"], 1)
+        self.assertTrue(by_url[urls[1]]["note"].startswith(AUTO_MARK + "抓取失败"))
+        self.assertIn("抓不到条数", by_url[urls[1]]["note"])
+        self.assertEqual(by_url[urls[1]]["siteCount"], 0)
+        # 单次失败不预设 down，留给 --check 的两次阈值判定。
+        self.assertEqual(by_url[urls[1]]["health"], "unchecked")
+
+    def test_library_source_cap_is_independent_of_delivery_cap(self):
+        """资源库能装下的源数量远大于下发层的 20 条上限。"""
+        configs = [{"name": f"源{i}", "url": f"https://box{i}.example.com/tv.json",
+                    "sites": [], "error": "抓不到条数"} for i in range(30)]
+        lib = build_library(configs)
+        self.assertEqual(len(lib["sources"]), 30)
+        normalized, warnings = normalize_library({"vod": lib})
+        self.assertEqual(len(normalized["vod"]["sources"]), 30)
+        self.assertFalse(any("library.vod.sources" in w for w in warnings))
 
 
 class HealthCheckTests(unittest.TestCase):

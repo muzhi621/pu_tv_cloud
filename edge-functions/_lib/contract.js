@@ -128,6 +128,9 @@ export const MAX_VOD_SOURCES = 20;
 export const MAX_MANUAL_SEED_URLS = 50;
 export const MAX_VOD_SITES = 500;
 export const MAX_VOD_SITES_PER_SOURCE = 200;
+// 资源库是站点池，容量独立于下发层；2000 站点约 400KB，仍在 900KB 库上限内。
+export const MAX_LIBRARY_VOD_SOURCES = 250;
+export const MAX_LIBRARY_VOD_SITES = 2000;
 /** jx 解析接口条数上限：一份配置通常 4~10 条，20 足够且不会撑大文档。 */
 export const MAX_VOD_PARSES = 20;
 export const MAX_LIBRARY_BYTES = MAX_DOCUMENT_BYTES;
@@ -1859,11 +1862,11 @@ function normalizeLibraryVod(part, warnings) {
 
   if (raw.sources !== undefined && raw.sources !== null) {
     if (!Array.isArray(raw.sources)) throw new ConfigError('library.vod.sources 必须是数组');
-    if (raw.sources.length > MAX_VOD_SOURCES) {
-      warnings.push(`library.vod.sources: 超过 ${MAX_VOD_SOURCES} 个上限，已截断`);
+    if (raw.sources.length > MAX_LIBRARY_VOD_SOURCES) {
+      warnings.push(`library.vod.sources: 超过 ${MAX_LIBRARY_VOD_SOURCES} 个上限，已截断`);
     }
     const taken = new Set();
-    for (const entry of raw.sources.slice(0, MAX_VOD_SOURCES)) {
+    for (const entry of raw.sources.slice(0, MAX_LIBRARY_VOD_SOURCES)) {
       const item = libraryItem(entry, 'library.vod.sources', warnings);
       if (!item) continue;
       let id = libraryId(item, 'vs_', LIB_VOD_SOURCE_ID_RE, 'library.vod.sources');
@@ -1907,15 +1910,15 @@ function normalizeLibraryVod(part, warnings) {
 
   if (raw.sites !== undefined && raw.sites !== null) {
     if (!Array.isArray(raw.sites)) throw new ConfigError('library.vod.sites 必须是数组');
-    if (raw.sites.length > MAX_VOD_SITES) {
-      warnings.push(`library.vod.sites: 超过 ${MAX_VOD_SITES} 个上限，已截断`);
+    if (raw.sites.length > MAX_LIBRARY_VOD_SITES) {
+      warnings.push(`library.vod.sites: 超过 ${MAX_LIBRARY_VOD_SITES} 个上限，已截断`);
     }
     const sourceIds = new Set(out.sources.map((item) => item.id));
     // 站点里的 ext / api 若写成 "./libs/xxx.json"，按所属源的配置地址解析。
     const sourceUrlById = new Map(out.sources.map((item) => [item.id, item.url]));
     const perSource = new Map();
     const seen = new Set();
-    for (const entry of raw.sites.slice(0, MAX_VOD_SITES)) {
+    for (const entry of raw.sites.slice(0, MAX_LIBRARY_VOD_SITES)) {
       const item = libraryItem(entry, 'library.vod.sites', warnings);
       if (!item) continue;
       const sourceId = str(item.sourceId, '', 'library.vod.sites.sourceId', 32);
