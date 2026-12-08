@@ -1172,6 +1172,39 @@ test('终端在线/离线常驻显示，且不依赖连接设备', async () => {
   assert.match(app, /在线 ' \+ online/, '状态条未显示在线台数');
 });
 
+test('TVBox 2423 加密配置：编辑器解密后再解析', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const app = await readFile(new URL('../editor/app.js', import.meta.url), 'utf8');
+  const page = await readFile(new URL('../edge-functions/_lib/editor.js', import.meta.url), 'utf8');
+
+  const start = app.indexOf('function hexToBytes(');
+  const end = app.indexOf('function parseTvboxJson(');
+  assert.ok(start > 0 && end > start, 'app.js 里找不到 2423 解密函数');
+  const decode = new Function(app.slice(start, end) + '; return decodeTvboxEncryptedText;')();
+
+  const plain = JSON.stringify({
+    name: '加密源',
+    sites: [{ key: 'a', name: 'A', api: 'https://a.example.com/api.php' }],
+  });
+  const keyText = 'dcd3b1c60f3dd';
+  const ivText = '4695983405117';
+  const subtle = globalThis.crypto.subtle;
+  const key = await subtle.importKey(
+    'raw', new TextEncoder().encode(keyText.padEnd(16, '0')),
+    { name: 'AES-CBC' }, false, ['encrypt']);
+  const cipher = new Uint8Array(await subtle.encrypt(
+    { name: 'AES-CBC', iv: new TextEncoder().encode(ivText.padEnd(16, '0')) },
+    key, new TextEncoder().encode(plain)));
+  const head = new TextEncoder().encode('$#' + keyText + '#$');
+  const tail = new TextEncoder().encode(ivText);
+  const all = new Uint8Array(head.length + cipher.length + tail.length);
+  all.set(head, 0); all.set(cipher, head.length); all.set(tail, head.length + cipher.length);
+  const hex = Array.from(all, (byte) => byte.toString(16).padStart(2, '0')).join('');
+
+  assert.equal(await decode(hex), plain, '2423 配置解密结果不一致');
+  assert.ok(page.includes('decodeTvboxEncryptedText'), '内联生成物缺少 2423 解密函数');
+});
+
 test('套餐配置模块：上下模块列表 + 单模块弹窗仍复用原表单字段', async () => {
   const { readFile } = await import('node:fs/promises');
   const html = await readFile(new URL('../editor/index.html', import.meta.url), 'utf8');

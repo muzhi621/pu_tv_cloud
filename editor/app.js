@@ -3405,6 +3405,60 @@ function decodeTvboxBase64(raw) {
  * 尾部逗号、以及常见的 base64 封装。失败时带上内容预览，便于区分
  「地址失效返回网页/图片」与「配置格式暂不支持」。
  */
+/** 整段十六进制文本 → 字节；只接受偶数位合法 hex，失败直接抛错。 */
+function hexToBytes(raw) {
+  const text = String(raw == null ? '' : raw).replace(/\s+/g, '');
+  if (text.length < 64 || text.length % 2 || !/^[0-9a-fA-F]+$/.test(text)) {
+    throw new Error('不是合法的十六进制配置');
+  }
+  const bytes = new Uint8Array(text.length / 2);
+  for (let i = 0; i < bytes.length; i += 1) {
+    bytes[i] = parseInt(text.slice(i * 2, i * 2 + 2), 16);
+  }
+  return bytes;
+}
+
+/**
+ * 解密 TVBox 的 2423 加密配置。
+ *
+ * 结构（整段先 hex 解码）：`$#` + key(右补 0 到 16 字节) + `#$` + 密文 +
+ * 末尾 13 字节 IV(同样右补 0)。密文是 AES-128-CBC / PKCS7；Web Crypto
+ * 的 decrypt 会自动去掉 PKCS7 填充。非 2423 内容原样返回，避免影响明文、
+ * base64 与普通 hex 配置。
+ */
+async function decodeTvboxEncryptedText(raw) {
+  const text = String(raw == null ? '' : raw).trim();
+  if (!/^2423/i.test(text)) return raw;
+  let bytes;
+  try { bytes = hexToBytes(text); } catch (_) { return raw; }
+  // 只取可打印 ASCII 头尾，二进制密文不能直接 String.fromCharCode 拼大字符串。
+  let head = '';
+  for (let i = 0; i < Math.min(64, bytes.length); i += 1) head += String.fromCharCode(bytes[i]);
+  const start = head.indexOf('$#');
+  const mid = head.indexOf('#$', start + 2);
+  let tail = '';
+  for (let i = Math.max(0, bytes.length - 16); i < bytes.length; i += 1) {
+    tail += String.fromCharCode(bytes[i]);
+  }
+  if (start !== 0 || mid < 0) return raw;
+  const keyText = head.slice(start + 2, mid);
+  const ivText = tail.slice(-13);
+  const cipher = bytes.slice(mid + 2, bytes.length - 13);
+  if (!keyText || !ivText || !cipher.length || cipher.length % 16) {
+    throw new Error('2423 加密配置结构不完整');
+  }
+  const subtle = globalThis.crypto && globalThis.crypto.subtle;
+  if (!subtle) {
+    throw new Error('当前浏览器不支持 Web Crypto，无法解密 2423 配置；可改用「不解析，只下发配置 URL」');
+  }
+  const enc = new TextEncoder();
+  const key = await subtle.importKey('raw', enc.encode(keyText.padEnd(16, '0')),
+    { name: 'AES-CBC' }, false, ['decrypt']);
+  const plain = await subtle.decrypt(
+    { name: 'AES-CBC', iv: enc.encode(ivText.padEnd(16, '0')) }, key, cipher);
+  return new TextDecoder('utf-8').decode(plain);
+}
+
 function parseTvboxJson(text) {
   const raw = String(text == null ? '' : text).replace(/^\uFEFF/, '').trim();
   if (!raw) throw new Error('返回内容为空');
@@ -3666,8 +3720,9 @@ async function addVodSource() {
   statusText('正在抓取 TVBox 配置…');
   try {
     const text = await fetchRemoteText(url);
+    const decodedText = await decodeTvboxEncryptedText(text);
     let json = null;
-    try { json = parseTvboxJson(text); } catch (error) {
+    try { json = parseTvboxJson(decodedText); } catch (error) {
       // 保留解析器给出的具体原因（内容预览 / base64 失败等），别再吞成一句笼统提示。
       throw new Error(error && error.message ? error.message : '返回内容不是合法 TVBox 配置');
     }
@@ -3721,7 +3776,8 @@ async function addVodSource() {
     const fetchSub = async (sub) => {
       try {
         // 子仓里的 ./ 相对路径要按「子仓自己的地址」解析，不能用主仓的 base。
-        const subJson = parseTvboxJson(await fetchRemoteText(sub));
+        const subText = await fetchRemoteText(sub);
+        const subJson = parseTvboxJson(await decodeTvboxEncryptedText(subText));
         return { ok: true, sub, configs: collectTvboxConfigs(subJson, sub) };
       } catch (error) {
         return { ok: false, sub, reason: String(error && error.message ? error.message : error) };
