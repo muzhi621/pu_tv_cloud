@@ -314,17 +314,18 @@ textarea.raw {
 .bundle-card .bundle-head strong { font-size: 15px; }
 .bundle-card .toolbar { margin-top: 10px; }
 
-/* ---- 套餐 / 单终端配置模块：横向卡片 + 单模块弹窗 ---- */
-/* 内容逐年变多，一整页竖排会把「改哪一项」淹没在滚动里；固定宽度横向排，
-   窄屏可左右滑动，始终只露出当前要编辑的模块摘要。 */
+/* ---- 套餐 / 单终端配置模块：上下列表 + 单模块弹窗 ---- */
+/* 一行一个模块，从上往下排列；编号和「点击编辑」固定在两端，
+   标题与摘要对齐成一列，滚动时不用左右拖动。 */
 .section-card-row {
-  display: flex; gap: 12px; margin-top: 12px; padding: 2px 2px 10px;
-  overflow-x: auto; scroll-snap-type: x proximity;
+  display: grid; gap: 8px; margin-top: 12px; padding: 2px 2px 10px;
 }
 .section-card {
-  flex: 0 0 216px; scroll-snap-align: start;
-  display: flex; flex-direction: column; align-items: flex-start; gap: 8px;
-  min-height: 132px; padding: 14px 15px; text-align: left;
+  display: grid;
+  grid-template-columns: 38px minmax(0, 1fr) auto;
+  grid-template-rows: auto auto;
+  align-items: center; column-gap: 12px; row-gap: 2px;
+  width: 100%; min-height: 66px; padding: 10px 14px; text-align: left;
   background: var(--card); color: var(--foreground);
   border: 1px solid var(--border); border-radius: var(--radius-lg);
   box-shadow: var(--shadow-sm); cursor: pointer;
@@ -333,20 +334,28 @@ textarea.raw {
 .section-card:hover {
   border-color: color-mix(in oklch, var(--primary) 45%, var(--border));
   box-shadow: var(--shadow-md);
-  transform: translateY(-2px);
 }
 .section-card:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
 .section-card-index {
-  font-size: 11px; font-weight: 700; letter-spacing: .08em;
+  grid-column: 1; grid-row: 1 / span 2;
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 34px; height: 34px; border-radius: var(--radius-md);
+  background: color-mix(in oklch, var(--primary) 10%, var(--card));
+  font-size: 12px; font-weight: 700; letter-spacing: .04em;
   color: var(--primary);
 }
-.section-card strong { font-size: 14px; line-height: 1.35; }
+.section-card strong {
+  grid-column: 2; grid-row: 1;
+  font-size: 14px; line-height: 1.35;
+}
 .section-card-summary {
+  grid-column: 2; grid-row: 2;
   font-size: 12px; line-height: 1.5; color: var(--muted-foreground);
   word-break: break-word;
 }
 .section-card-edit {
-  margin-top: auto; font-size: 12px; font-weight: 600; color: var(--primary);
+  grid-column: 3; grid-row: 1 / span 2;
+  white-space: nowrap; font-size: 12px; font-weight: 600; color: var(--primary);
 }
 .section-modal-card {
   width: min(900px, 100%); max-height: 88vh;
@@ -403,6 +412,37 @@ textarea.raw {
 }
 .df-multi label:hover { background: var(--accent); border-color: color-mix(in oklch, var(--primary) 30%, var(--border)); }
 .df-multi input { accent-color: var(--primary); }
+
+/* TVBox 线路下发：一行一条线路，展开后才铺该线路的站点。 */
+.vod-source-list { display: grid; gap: 6px; margin: 8px 0 12px; }
+.vod-source-row {
+  border: 1px solid var(--border); border-radius: var(--radius-md);
+  background: var(--card); overflow: hidden;
+}
+.vod-source-row.picked { border-color: color-mix(in oklch, var(--primary) 35%, var(--border)); }
+.vod-source-row.is-default { background: var(--accent); }
+.vod-source-main {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px;
+  padding: 8px 10px;
+}
+.vod-source-name { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; cursor: pointer; }
+.vod-source-name input { accent-color: var(--primary); }
+.vod-source-actions { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; }
+.vod-source-actions > .tiny, .vod-default-btn {
+  height: 26px; padding: 0 9px; font-size: 12px; line-height: 24px;
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: var(--card); color: var(--foreground); cursor: pointer;
+}
+.vod-source-actions > .tiny:hover { background: var(--accent); border-color: var(--primary); color: var(--primary); }
+.vod-default-btn { display: inline-flex; align-items: center; gap: 4px; }
+.vod-default-btn input { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+.vod-default-btn.primary { background: var(--primary); border-color: var(--primary); color: var(--primary-foreground); }
+.vod-source-detail {
+  padding: 8px 10px 10px 34px;
+  border-top: 1px dashed var(--border);
+  background: color-mix(in oklch, var(--secondary) 60%, var(--card));
+}
+.vod-source-detail .lib-scroll { max-height: 220px; background: var(--card); }
 
 /* 公告实时预览卡 */
 .notice-preview {

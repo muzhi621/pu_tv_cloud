@@ -1172,7 +1172,7 @@ test('终端在线/离线常驻显示，且不依赖连接设备', async () => {
   assert.match(app, /在线 ' \+ online/, '状态条未显示在线台数');
 });
 
-test('套餐配置模块：横向卡片 + 单模块弹窗仍复用原表单字段', async () => {
+test('套餐配置模块：上下模块列表 + 单模块弹窗仍复用原表单字段', async () => {
   const { readFile } = await import('node:fs/promises');
   const html = await readFile(new URL('../editor/index.html', import.meta.url), 'utf8');
   const css = await readFile(new URL('../editor/style.css', import.meta.url), 'utf8');
@@ -1180,7 +1180,12 @@ test('套餐配置模块：横向卡片 + 单模块弹窗仍复用原表单字�
   const page = await readFile(new URL('../edge-functions/_lib/editor.js', import.meta.url), 'utf8');
 
   assert.match(html, /id="sectionModal"/, '模块弹窗容器缺失');
-  assert.match(css, /\.section-card-row/, '横向卡片列表样式缺失');
+  assert.match(css, /\.section-card-row[\s\S]*?display: grid/, '上下模块列表样式缺失');
+  assert.match(css, /\.section-card-edit[\s\S]*?grid-column: 3/, '行内编辑入口样式缺失');
+  assert.match(css, /\.vod-source-list[\s\S]*?display: grid/, 'TVBox 线路上下列表样式缺失');
+  assert.ok(app.includes('data-action="vod-source-detail"'), '缺少线路展开编辑入口');
+  assert.ok(app.includes('name="vod-default-source" data-df="vod.defaultSourceId"'),
+    '缺少行内设置默认线路控件');
   for (const mark of ['sectionModules', 'sectionCardsHtml', 'sectionBlockHtml',
     'renderSectionModal', 'openSectionModal', 'data-section']) {
     assert.ok(app.includes(mark), `editor/app.js 缺少 ${mark}`);
@@ -1299,6 +1304,9 @@ test('TVBox 解析失败可降级：只下发配置 URL，零站点源仍能下�
     assert.ok(page.includes(mark), `内联生成物缺少 ${mark}`);
   }
   assert.match(app, /不解析，只下发配置 URL/, '按钮文案缺失');
+  assert.match(app, /Promise\.all\(subUrls\.slice\(i, end\)\.map\(fetchSub\)\)/,
+    '聚合订阅子配置仍是串行抓取，失效线路会把按钮拖成「假死」');
+  assert.match(app, /正在抓取子配置/, '缺少批量抓取进度提示');
 
   // 抽取纯构造函数实跑：中文域名 punycode、中文路径 percent-encode，
   // 且必须是零站点的 url 模式（云端不解析）。

@@ -95,6 +95,7 @@ const state = {
   extraMode: null,
   extraData: null,
   sectionModalId: '',  // 套餐/单终端正在弹窗编辑的模块 id；空 = 弹窗关闭
+  vodModalSource: '',  // TVBox 下发弹窗里展开看站点的线路 id；空 = 全部收起
   dirty: false,
   devMode: false,
   // ---- 下发套餐（与设备无关，GET/PUT /api/bundles） ----
@@ -3715,20 +3716,41 @@ async function addVodSource() {
     // 多仓订阅常有 10+ 个族（每族一个 spider jar），截到 5 会让后半部分族
     // 的站点全部落到错误的 jar 上。
     const subUrls = [...subSet].slice(0, 12);
-    let subFailed = 0;
-    for (const sub of subUrls) {
+    // 聚合订阅里常有大量失效子线路，串行抓每条都要等云端 10s 超时，用户
+    // 只会看到按钮「卡死」。改成小并发抓取，结果按原顺序合并，保证站点顺序稳定。
+    const fetchSub = async (sub) => {
       try {
         // 子仓里的 ./ 相对路径要按「子仓自己的地址」解析，不能用主仓的 base。
         const subJson = parseTvboxJson(await fetchRemoteText(sub));
-        for (const cfg of collectTvboxConfigs(subJson, sub)) {
-          if (cfg.name) names.push(cfg.name);
-          mergeSpider(cfg.spider);
-          mergeParses(cfg.parses);
-          const part = tvboxSitesFrom(cfg.sites, sourceId, seen, seenIds, cfg.spider);
-          sites = sites.concat(part.sites);
-          skipped += part.skipped;
-        }
-      } catch (_) { subFailed += 1; }
+        return { ok: true, sub, configs: collectTvboxConfigs(subJson, sub) };
+      } catch (error) {
+        return { ok: false, sub, reason: String(error && error.message ? error.message : error) };
+      }
+    };
+    const subResults = [];
+    const SUB_BATCH = 4;
+    for (let i = 0; i < subUrls.length; i += SUB_BATCH) {
+      const end = Math.min(i + SUB_BATCH, subUrls.length);
+      statusText('正在抓取子配置 ' + end + '/' + subUrls.length + '…');
+      const batch = await Promise.all(subUrls.slice(i, end).map(fetchSub));
+      subResults.push(...batch);
+    }
+    let subFailed = 0;
+    let firstSubError = '';
+    for (const item of subResults) {
+      if (!item.ok) {
+        subFailed += 1;
+        if (!firstSubError) firstSubError = item.sub + '：' + item.reason;
+        continue;
+      }
+      for (const cfg of item.configs) {
+        if (cfg.name) names.push(cfg.name);
+        mergeSpider(cfg.spider);
+        mergeParses(cfg.parses);
+        const part = tvboxSitesFrom(cfg.sites, sourceId, seen, seenIds, cfg.spider);
+        sites = sites.concat(part.sites);
+        skipped += part.skipped;
+      }
     }
     // 与源级 jar 相同的站点级 jar 不重复下发（省流量；语义不变——终端
     // jarFor 对空 jar 会回退到源 jar）。
@@ -3770,7 +3792,8 @@ async function addVodSource() {
       + (skipped ? '，跳过 ' + skipped + ' 条（api 非法 / key 缺失或重复 / 超出单源 '
         + MAX_VOD_SITES_PER_SOURCE + ' 条上限）' : '')
       + (dropped ? '，超出资源库 ' + MAX_LIBRARY_VOD_SITES + ' 条上限丢弃 ' + dropped + ' 条' : '')
-      + (subFailed ? '，子配置抓取失败 ' + subFailed + ' 个' : '')
+      + (subFailed ? '，子配置抓取失败 ' + subFailed + ' 个'
+        + (firstSubError ? '（首个：' + firstSubError.slice(0, 120) + '）' : '') : '')
       + '。记得点「保存资源库」。';
     // 名称用过就清掉：下一个源重新起名，不会误带上一批的订阅名。
     state.tvboxName = '';
@@ -5721,28 +5744,53 @@ function deviceVodBlock() {
   const defaultInPool = !defaultSite || sitesOfPicked.some((site) => site.id === defaultSite);
   const defaultOrphan = defaultInPool ? null
     : orphanPicked.find((site) => site.id === defaultSite);
-  html += '<p class="meta">整源下发：勾选后该源下所有站点都会下发。</p>'
-    + '<div class="df-multi">' + sources.map((src) =>
-      '<label><input type="checkbox" data-df-multi="vod.sourceIds" data-value="' + esc(src.id) + '"'
-      + (pickedSources.includes(src.id) ? ' checked' : '') + '> '
-      + esc(src.name || src.url) + '（'
-      + allSites.filter((site) => site.sourceId === src.id).length + ' 个站点）</label>').join('')
-    + '</div>'
-    + '<p class="meta">' + (pickedSources.length
-      ? '再单独勾选具体站点（<b>只列上面勾选的源</b>，最多 300 条；多源时站点后面跟着源名）：'
-      : '勾选上面的源后，这里才会列出该源的站点；只勾源就是整源下发。') + '</p>'
-    + '<div class="lib-scroll lib-site-checks">'
-    + (sitesOfPicked.length ? sitesOfPicked.slice(0, 300).map((site) =>
-      '<label><input type="checkbox" data-df-multi="vod.siteIds" data-value="' + esc(site.id) + '"'
-      + (pickedSites.includes(site.id) ? ' checked' : '') + '> '
-      + '<code>' + esc(site.key) + '</code> ' + esc(site.name || '')
-      + (pickedSources.length > 1
-        ? ' <span class="meta">' + esc(sourceNameOf(site.sourceId)) + '</span>' : '')
-      + (site.note ? ' <span class="meta">' + esc(site.note) + '</span>' : '')
-      + '</label>').join('')
-      : '<p class="muted">' + (pickedSources.length ? '这些源下还没有站点。' : '还没有勾选任何源。')
-        + '</p>')
-    + '</div>'
+  // 线路改成一行一个：默认收起，点「展开编辑」才铺该线路的站点，
+  // 避免几十条线路 + 几百个站点一起把弹窗塞满。勾选与默认线路仍走原
+  // data-df-multi / data-df 路径，没有另建表单模型。
+  const sitesBySource = (sid) => allSites.filter((site) => site.sourceId === sid);
+  const sourceRowsHtml = sources.map((src) => {
+    const sid = src.id;
+    const list = sitesBySource(sid);
+    const picked = pickedSources.includes(sid);
+    const expanded = state.vodModalSource === sid;
+    const isDefault = defaultSource === sid;
+    const detail = expanded
+      ? '<div class="vod-source-detail">'
+        + '<p class="meta">' + (picked
+          ? '该源已整源勾选，下面站点全部下发；这里只作查看。取消源勾选后，站点勾选才会生效。'
+          : '该源未整源勾选，勾选下面站点可单独下发。')
+        + '</p>'
+        + (list.length
+          ? '<div class="lib-scroll lib-site-checks">' + list.map((site) =>
+            '<label><input type="checkbox" data-df-multi="vod.siteIds" data-value="' + esc(site.id) + '"'
+            + (pickedSites.includes(site.id) ? ' checked' : '') + '> '
+            + '<code>' + esc(site.key) + '</code> ' + esc(site.name || '')
+            + (site.note ? ' <span class="meta">' + esc(site.note) + '</span>' : '')
+            + '</label>').join('') + '</div>'
+          : '<p class="muted">这个源下还没有站点。</p>')
+        + '</div>'
+      : '';
+    return '<div class="vod-source-row' + (picked ? ' picked' : '')
+      + (isDefault ? ' is-default' : '') + '">'
+      + '<div class="vod-source-main">'
+      + '<label class="vod-source-name"><input type="checkbox" data-df-multi="vod.sourceIds"'
+      + ' data-value="' + esc(sid) + '"' + (picked ? ' checked' : '') + '> '
+      + '<strong>' + esc(src.name || src.url) + '</strong></label>'
+      + '<span class="meta">' + list.length + ' 个站点</span>'
+      + (isDefault ? '<span class="badge">默认线路</span>' : '')
+      + '<span class="vod-source-actions">'
+      + '<label class="tiny vod-default-btn' + (isDefault ? ' primary' : '') + '"'
+      + ' title="设为打开影音时进入的线路">'
+      + '<input type="radio" name="vod-default-source" data-df="vod.defaultSourceId"'
+      + ' value="' + esc(sid) + '"' + (isDefault ? ' checked' : '') + '>'
+      + (isDefault ? '已设默认' : '设置默认') + '</label>'
+      + '<button type="button" class="tiny" data-action="vod-source-detail"'
+      + ' data-id="' + esc(sid) + '">' + (expanded ? '收起' : '展开编辑') + '</button>'
+      + '</span></div>' + detail + '</div>';
+  }).join('');
+  html += '<p class="meta">整源下发：勾选后该源下所有站点都会下发；'
+    + '点「展开编辑」查看该线路的站点。点「设置默认」指定打开影音时进入的线路。</p>'
+    + '<div class="vod-source-list">' + sourceRowsHtml + '</div>'
     // 单独勾选、但源没勾的站点：仍然下发，收在折叠区里，主清单保持「只跟源走」。
     + (orphanPicked.length
       ? '<details class="vod-orphan"><summary>另有 ' + orphanPicked.length
@@ -5758,8 +5806,8 @@ function deviceVodBlock() {
         + '<div class="toolbar"><button class="tiny danger" data-lib="clear-vod-orphan-sites">'
         + '清空这些站点勾选</button></div>'
         + '</details>'
-      : '')
-    + '<label class="df-field"><span>默认线路（打开影音时自动进入，多源时生效）</span>'
+      : '');
+    + '<label class="df-field"><span>默认线路（也可直接点上面列表的「设置默认」）</span>'
     + '<select data-df="vod.defaultSourceId">'
     + '<option value="">不指定（跟随默认站点所属线路 / 第一条线路）</option>'
     + pickedSources.map((sid) => {
@@ -6007,8 +6055,8 @@ async function uploadWallpaper(file) {
 /**
  * 套餐 / 单终端共用的配置模块。
  *
- * 内容越来越多后一整页纵向铺开会找不到字段，这里把每节拆成「标题 + 摘要 +
- * 表单体」：外层只画横向卡片，点卡片才渲染对应模块的表单。所有 data-df /
+ * 内容越来越多后一整页铺开会找不到字段，这里把每节拆成「标题 + 摘要 +
+ * 表单体」：外层只画上下列表，点一行才渲染对应模块的表单。所有 data-df /
  * data-df-multi / data-path 路径与原整页版完全一致，写入的还是
  * state.doc.sections，所以不会出现「弹窗里改了但保存不带」。
  */
@@ -6180,9 +6228,9 @@ function sectionBlockHtml(mod) {
     + '<h3>' + esc(mod.title) + '</h3>' + mod.render() + '</div>';
 }
 
-/** 横向模块卡片：内容再多也只占一行，左右滑动即可看到全部模块。 */
+/** 上下模块列表：一行一个模块，从上往下依次排列。 */
 function sectionCardsHtml() {
-  return '<p class="hint">配置项已经按模块收进下面的横向列表：点卡片只编辑这一块，'
+  return '<p class="hint">配置项已经按模块收进下面的列表：点一行只编辑这一块，'
     + '改完点「完成」；整份配置仍需点页面底部的保存/下发按钮才会生效。</p>'
     + '<div class="section-card-row">' + sectionModules().map((mod, index) =>
       '<button type="button" class="section-card" data-section="' + esc(mod.id) + '"'
@@ -6593,6 +6641,8 @@ function applyDfControl(target) {
     // 终端只读展开后的字段，选择本身没有下发意义。
     if (target.dataset.df === 'update.updateId') applyUpdateVersion(value);
     markDirty();
+    // 线路行里的「设置默认」是 radio；重绘一次让徽标、按钮状态和套餐摘要同步。
+    if (target.dataset.df === 'vod.defaultSourceId') render();
     // 公告文案改动即时反映到预览，不整页重绘（避免输入框失焦）。
     if (target.dataset.df.indexOf('startup.notice.') === 0) syncNoticePreview();
     return true;
@@ -6602,7 +6652,8 @@ function applyDfControl(target) {
     const current = new Set(getPath(state.doc.sections, path) || []);
     if (target.checked) current.add(target.dataset.value);
     else current.delete(target.dataset.value);
-    setPath(state.doc.sections, path, [...current]);
+    const next = [...current];
+    setPath(state.doc.sections, path, next);
     // 勾了账号就顺手打开「云端接管本节」：两个开关分开时，用户只勾账号
     // 不勾开关，终端会整节跳过（云端存着凭证但电视报没配置）。
     if (path === 'pan.accountIds' && target.checked) {
@@ -6611,7 +6662,10 @@ function applyDfControl(target) {
     markDirty();
     // 站点清单跟着「勾选的源」走：勾上/取消一个源必须立刻重绘，
     // 否则下面列的还是上一次的站点，用户会以为勾了没反应。
-    if (path === 'vod.sourceIds') render();
+    if (path === 'vod.sourceIds') {
+      if (state.vodModalSource && !next.includes(state.vodModalSource)) state.vodModalSource = '';
+      render();
+    }
     return true;
   }
   return false;
@@ -6655,6 +6709,12 @@ function onAction(button) {
   const action = button.dataset.action;
   if (action === 'goto-devices') { state.activeTab = 'devices'; render(); return; }
   if (action === 'goto-vod-lib') { state.activeTab = 'vod-lib'; render(); return; }
+  if (action === 'vod-source-detail') {
+    // 纯展开/收起，不改配置；别在这里 markDirty，否则取消勾选也算「未保存」。
+    state.vodModalSource = state.vodModalSource === button.dataset.id ? '' : button.dataset.id;
+    renderPanel();
+    return;
+  }
   if (action === 'menu-up' || action === 'menu-down') {
     const list = state.doc.sections.navigation.railMenuIds;
     const index = list.indexOf(button.dataset.id);
