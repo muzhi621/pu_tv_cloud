@@ -85,6 +85,24 @@
     <div id="planPreviewCard" class="plan-preview-card"></div>
   </div>
 
+  <!--
+    套餐 / 单终端的模块编辑弹窗：横排卡片只放摘要，点开才渲染该模块表单。
+    表单字段与整页版共用 data-df 路径，写入同一份 state.doc.sections。
+  -->
+  <div id="sectionModal" class="login-mask" hidden>
+    <div class="section-modal-card">
+      <div class="section-modal-head">
+        <h2 id="sectionModalTitle">编辑模块</h2>
+        <button type="button" class="tiny ghost" data-section-modal="close" aria-label="关闭">×</button>
+      </div>
+      <div id="sectionModalBody" class="section-modal-body"></div>
+      <div class="toolbar section-modal-foot">
+        <button type="button" class="primary" data-section-modal="done">完成</button>
+        <span class="meta">改动先留在套餐草稿里，点「保存套餐」后才下发。</span>
+      </div>
+    </div>
+  </div>
+
   <!-- 修改密码：改完所有会话失效，需要重新登录 -->
   <div id="pwdMask" class="login-mask" hidden>
     <form id="pwdForm" class="login-card">

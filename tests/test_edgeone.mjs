@@ -1172,6 +1172,25 @@ test('终端在线/离线常驻显示，且不依赖连接设备', async () => {
   assert.match(app, /在线 ' \+ online/, '状态条未显示在线台数');
 });
 
+test('套餐配置模块：横向卡片 + 单模块弹窗仍复用原表单字段', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const html = await readFile(new URL('../editor/index.html', import.meta.url), 'utf8');
+  const css = await readFile(new URL('../editor/style.css', import.meta.url), 'utf8');
+  const app = await readFile(new URL('../editor/app.js', import.meta.url), 'utf8');
+  const page = await readFile(new URL('../edge-functions/_lib/editor.js', import.meta.url), 'utf8');
+
+  assert.match(html, /id="sectionModal"/, '模块弹窗容器缺失');
+  assert.match(css, /\.section-card-row/, '横向卡片列表样式缺失');
+  for (const mark of ['sectionModules', 'sectionCardsHtml', 'sectionBlockHtml',
+    'renderSectionModal', 'openSectionModal', 'data-section']) {
+    assert.ok(app.includes(mark), `editor/app.js 缺少 ${mark}`);
+    assert.ok(page.includes(mark), `内联生成物缺少 ${mark}`);
+  }
+  // 弹窗不是另写一套表单：字段仍经 applyDfControl 写入 state.doc.sections。
+  assert.match(app, /function applyDfControl\(target\)/, '共用字段写入函数缺失');
+  assert.match(app, /sectionMask\.addEventListener\('change'/, '弹窗 change 事件未接入');
+});
+
 test('TVBox 源双轨：mode 规范化、URL 下发与解析站点兜底', async () => {
   const { readFile } = await import('node:fs/promises');
   const [library] = normalizeLibrary({

@@ -94,6 +94,7 @@ const state = {
   activeTab: 'bundles',
   extraMode: null,
   extraData: null,
+  sectionModalId: '',  // 套餐/单终端正在弹窗编辑的模块 id；空 = 弹窗关闭
   dirty: false,
   devMode: false,
   // ---- 下发套餐（与设备无关，GET/PUT /api/bundles） ----
@@ -2745,7 +2746,7 @@ function renderBundleEditor() {
     + '<select id="bundleDispatchDevice">' + (deviceOptions || '<option value="">暂无终端</option>') + '</select>'
     + '<button class="tiny primary" data-bundle="dispatch" data-id="' + esc(bundle.id) + '">下发到终端</button>'
     + '</div></div>'
-    + sectionsFormHtml()
+    + sectionCardsHtml()
     + '<div class="toolbar" style="margin-top:16px">'
     + '<button class="primary" data-bundle="save">保存套餐</button>'
     + '<button class="ghost" data-bundle="back">取消</button>'
@@ -5448,6 +5449,8 @@ function renderPanel() {
     'pan-lib': renderPanLibrary, devices: renderDevices, notify: renderNotify };
   const renderer = renderers[state.activeTab] || renderBundles;
   $('panel').innerHTML = renderer();
+  // 弹窗里的表单与 #panel 共用模型；面板重绘后同步弹窗，避免看到旧值。
+  if (state.sectionModalId) renderSectionModal();
 }
 
 function diffLines() {
@@ -5936,10 +5939,12 @@ async function uploadUpdateManifest(file) {
  * 首页壁纸（全局背景）：上传到 /api/assets 后下发绝对 http(s) 地址。
  * 与二维码共用同一上传通道，受同一上限（512 KB）约束——建议 16:9 横图压缩后上传。
  */
-function wallpaperField() {
+function wallpaperField(includeHeading) {
   const value = String(getPath(state.doc.sections, 'navigation.wallpaper.imageUrl') || '');
   const isImage = /^https?:\/\//i.test(value) || value.startsWith('data:');
-  return '<h3 style="margin-top:24px">首页壁纸（全局背景）</h3>' +
+  // 弹窗标题已经写了模块名，体内再挂一个 h3 会重复；老调用点不传参时保持原样。
+  return (includeHeading === false ? ''
+    : '<h3 style="margin-top:24px">首页壁纸（全局背景）</h3>') +
     '<p class="hint">上传后下发到所有终端的主界面背景。留空或关闭开关时终端沿用本地壁纸设置。</p>' +
     checkline('navigation.wallpaper.enabled', '启用云端壁纸') +
     '<label class="df-field"><span>壁纸图片地址（http/https）</span>' +
@@ -5999,7 +6004,15 @@ async function uploadWallpaper(file) {
   }
 }
 
-function sectionsFormHtml() {
+/**
+ * 套餐 / 单终端共用的配置模块。
+ *
+ * 内容越来越多后一整页纵向铺开会找不到字段，这里把每节拆成「标题 + 摘要 +
+ * 表单体」：外层只画横向卡片，点卡片才渲染对应模块的表单。所有 data-df /
+ * data-df-multi / data-path 路径与原整页版完全一致，写入的还是
+ * state.doc.sections，所以不会出现「弹窗里改了但保存不带」。
+ */
+function sectionModules() {
   const menus = menuItems();
   // 空分组就地补默认三大类：套餐与终端无关，界面不能因为「还没加载过文档」
   // 就渲染成空白。保存时这些默认值随之落库，与终端内置默认一致。
@@ -6015,80 +6028,204 @@ function sectionsFormHtml() {
     { value: 'dialog', label: '弹窗提示' },
     { value: 'force', label: '强制更新' },
   ];
+  const sec = (key) => (state.doc && state.doc.sections && isObj(state.doc.sections[key])
+    ? state.doc.sections[key] : {});
 
+  return [
+    {
+      id: 'navigation',
+      title: '导航（左侧三大类）',
+      summary: () => {
+        const nav = sec('navigation');
+        return (nav.managed ? '云端接管' : '本地默认') + ' · '
+          + arr(nav.railMenuIds).length + ' 个二级菜单';
+      },
+      render: () => dfCheck('navigation.managed', '云端接管本节')
+        + '<p class="meta">一级栏固定为 ' + esc(groups.map((g) => g.label).join(' / ') || 'IPTV / 影音 / 设置')
+        + '；下面的白名单控制全局可见的二级菜单，分组勾选控制每个一级块展开哪些项。</p>'
+        + dfSelect('navigation.defaultGroupId', '启动默认一级块',
+          groups.map((g) => ({ value: g.id, label: g.label })))
+        + dfMulti('navigation.railMenuIds', menus, (item) => item.name || item.id)
+        + '<p class="meta">各一级块的二级菜单（终端取「白名单 ∩ 本块勾选」的交集，两处都要勾）：</p>'
+        + (groups.length
+          ? groups.map((group, index) =>
+              '<p class="meta">' + esc(group.label || group.id) + '</p>'
+              + dfMulti('navigation.groups.' + index + '.children', childItems,
+                (item) => item.name || item.id)).join('')
+          : '<p class="meta">当前文档还没有分组信息，保存一次后服务端会按默认三大类补齐。</p>'),
+    },
+    {
+      id: 'wallpaper',
+      title: '首页壁纸（全局背景）',
+      summary: () => {
+        const wp = getPath(state.doc && state.doc.sections, 'navigation.wallpaper') || {};
+        return wp.enabled ? '已启用 · ' + String(wp.boxFit || 'cover') : '未启用';
+      },
+      render: () => wallpaperField(false),
+    },
+    {
+      id: 'notice',
+      title: '开机公告',
+      summary: () => {
+        const n = sec('startup').notice || {};
+        if (!n.enabled) return '未启用';
+        const hit = noticeModes.find((item) => item.value === n.mode);
+        return '已启用 · ' + (hit ? hit.label : '每次都弹');
+      },
+      render: () => dfCheck('startup.notice.enabled', '启用公告')
+        + dfCheck('startup.notice.dismissible', '允许关闭')
+        + dfSelect('startup.notice.mode', '显示频率', noticeModes)
+        + dfText('startup.notice.titleI18n.zh', '公告标题（中文）')
+        + dfText('startup.notice.titleI18n.en', '公告标题（英文）')
+        + dfTextArea('startup.notice.bodyI18n.zh', '公告正文（中文）')
+        + dfTextArea('startup.notice.bodyI18n.en', '公告正文（英文）')
+        + '<p class="meta">终端按系统语言选择中文/英文文案；标题与正文都留空时不弹公告。</p>'
+        + noticePreviewHtml(),
+    },
+    {
+      id: 'exitDialog',
+      title: '退出 App 弹窗',
+      summary: () => {
+        const d = sec('startup').exitDialog || {};
+        return d.enabled ? '云端接管 · ' + (d.dismissible ? '可取消' : '不可取消') : '本地默认';
+      },
+      render: () => dfCheck('startup.exitDialog.enabled', '云端接管退出弹窗（关闭则沿用本地默认）')
+        + dfCheck('startup.exitDialog.dismissible', '可取消（关掉则只能退出）')
+        + dfCheck('startup.exitDialog.showDonate', '显示捐赠二维码')
+        + dfSelect('startup.exitDialog.mode', '显示频率', noticeModes)
+        + dfText('startup.exitDialog.titleI18n.zh', '标题（中文）', 'text')
+        + dfTextArea('startup.exitDialog.bodyI18n.zh', '正文（中文）', 3)
+        + qrImageField()
+        + dfText('startup.exitDialog.qrCaptionI18n.zh', '二维码下方标题（中文）', 'text')
+        + dfText('startup.exitDialog.donateBodyI18n.zh', '捐赠说明（中文）', 'text')
+        + dfText('startup.exitDialog.confirmTextI18n.zh', '确定按钮文案（中文）', 'text')
+        + dfText('startup.exitDialog.cancelTextI18n.zh', '取消按钮文案（中文）', 'text'),
+    },
+    {
+      id: 'update',
+      title: '在线更新',
+      summary: () => {
+        const u = sec('update');
+        if (!u.managed) return '本地默认';
+        if (u.updateId) return '指定版本 · ' + u.updateId;
+        return u.autoCheck ? '自动检查 · ' + (u.checkIntervalHours || 0) + ' 小时' : '手动检查';
+      },
+      render: () => dfCheck('update.managed', '云端接管本节')
+        + dfSelect('update.updateId', '指定更新版本', updateVersionOptions())
+        + '<p class="meta">选定版本后，绑定该套餐的终端会直接认定「有新版本」，'
+        + '并从该版本的安装包地址下载：版本号、说明、按架构的直链会一起写进本节，'
+        + '终端不必再去查云端清单。选「不指定」则维持原来的「按更新源查云端清单」。</p>'
+        + dfCheck('update.autoCheck', '自动检查更新')
+        + dfText('update.checkIntervalHours', '检查间隔（小时）', 'number')
+        + dfSelect('update.prompt', '提示方式', prompts),
+    },
+    {
+      id: 'iptv',
+      title: 'IPTV 套餐下发',
+      summary: () => {
+        const iptv = sec('iptv');
+        return arr(iptv.packageIds).length + ' 个源套餐'
+          + (iptv.managed ? ' · 已接管' : '');
+      },
+      render: () => deviceIptvBlock(),
+    },
+    {
+      id: 'headers',
+      title: 'IPTV 请求头',
+      summary: () => {
+        const h = sec('iptv').requestHeaders || {};
+        const count = ['userAgent', 'referer', 'cookie']
+          .filter((key) => String(h[key] || '').trim()).length;
+        return count ? '已填 ' + count + ' 项' : '沿用终端现值';
+      },
+      render: () => dfText('iptv.requestHeaders.userAgent', 'User-Agent')
+        + dfText('iptv.requestHeaders.referer', 'Referer')
+        + dfTextArea('iptv.requestHeaders.cookie', 'Cookie（形如 a=b; c=d）', 2)
+        + '<p class="meta">这三项随拉流与播放请求一起带给源站，用于少数需要防盗链 Referer / 专用 UA 的源。'
+        + '<b>留空＝不改动终端现有值</b>（升级后终端上已配好的请求头不会被清掉）；'
+        + '改动按字段生效，不需要勾「云端接管本节」，终端下一次同步（约 3 分钟内）后生效。</p>',
+    },
+    {
+      id: 'vod',
+      title: 'TVBox 站点下发',
+      summary: () => {
+        const vod = sec('vod');
+        return arr(vod.sourceIds).length + ' 条线路 · '
+          + (vod.defaultSourceId ? '已设默认线路' : '默认线路自动');
+      },
+      render: () => deviceVodBlock(),
+    },
+    {
+      id: 'pan',
+      title: '网盘凭证下发',
+      summary: () => {
+        const pan = sec('pan');
+        return arr(pan.accountIds).length + ' 个账号'
+          + (pan.managed ? ' · 已接管' : '');
+      },
+      render: () => devicePanBlock(),
+    },
+  ];
+}
+
+/** 兼容旧调用点：一整页表单（调试/对比时用，界面本身已改成卡片入口）。 */
+function sectionsFormHtml() {
   return '<div class="df-grid">'
-
-    + '<div class="df-block"><h3>导航（左侧三大类）</h3>'
-    + dfCheck('navigation.managed', '云端接管本节')
-    + '<p class="meta">一级栏固定为 ' + esc(groups.map((g) => g.label).join(' / ') || 'IPTV / 影音 / 设置')
-    + '；下面的白名单控制全局可见的二级菜单，分组勾选控制每个一级块展开哪些项。</p>'
-    + dfSelect('navigation.defaultGroupId', '启动默认一级块',
-      groups.map((g) => ({ value: g.id, label: g.label })))
-    + dfMulti('navigation.railMenuIds', menus, (item) => item.name || item.id)
-    + '<p class="meta">各一级块的二级菜单（终端取「白名单 ∩ 本块勾选」的交集，两处都要勾）：</p>'
-    + (groups.length
-      ? groups.map((group, index) =>
-          '<p class="meta">' + esc(group.label || group.id) + '</p>'
-          + dfMulti('navigation.groups.' + index + '.children', childItems,
-            (item) => item.name || item.id)).join('')
-      : '<p class="meta">当前文档还没有分组信息，保存一次后服务端会按默认三大类补齐。</p>')
-    + '</div>'
-
-    + '<div class="df-block">' + wallpaperField() + '</div>'
-
-    + '<div class="df-block"><h3>开机公告</h3>'
-    + dfCheck('startup.notice.enabled', '启用公告')
-    + dfCheck('startup.notice.dismissible', '允许关闭')
-    + dfSelect('startup.notice.mode', '显示频率', noticeModes)
-    + dfText('startup.notice.titleI18n.zh', '公告标题（中文）')
-    + dfText('startup.notice.titleI18n.en', '公告标题（英文）')
-    + dfTextArea('startup.notice.bodyI18n.zh', '公告正文（中文）')
-    + dfTextArea('startup.notice.bodyI18n.en', '公告正文（英文）')
-    + '<p class="meta">终端按系统语言选择中文/英文文案；标题与正文都留空时不弹公告。</p>'
-    + noticePreviewHtml()
-    + '</div>'
-
-    + '<div class="df-block"><h3>退出 App 弹窗</h3>'
-    + dfCheck('startup.exitDialog.enabled', '云端接管退出弹窗（关闭则沿用本地默认）')
-    + dfCheck('startup.exitDialog.dismissible', '可取消（关掉则只能退出）')
-    + dfCheck('startup.exitDialog.showDonate', '显示捐赠二维码')
-    + dfSelect('startup.exitDialog.mode', '显示频率', noticeModes)
-    + dfText('startup.exitDialog.titleI18n.zh', '标题（中文）', 'text')
-    + dfTextArea('startup.exitDialog.bodyI18n.zh', '正文（中文）', 3)
-    + qrImageField()
-    + dfText('startup.exitDialog.qrCaptionI18n.zh', '二维码下方标题（中文）', 'text')
-    + dfText('startup.exitDialog.donateBodyI18n.zh', '捐赠说明（中文）', 'text')
-    + dfText('startup.exitDialog.confirmTextI18n.zh', '确定按钮文案（中文）', 'text')
-    + dfText('startup.exitDialog.cancelTextI18n.zh', '取消按钮文案（中文）', 'text')
-    + '</div>'
-
-    + '<div class="df-block"><h3>在线更新</h3>'
-    + dfCheck('update.managed', '云端接管本节')
-    + dfSelect('update.updateId', '指定更新版本', updateVersionOptions())
-    + '<p class="meta">选定版本后，绑定该套餐的终端会直接认定「有新版本」，'
-    + '并从该版本的安装包地址下载：版本号、说明、按架构的直链会一起写进本节，'
-    + '终端不必再去查云端清单。选「不指定」则维持原来的「按更新源查云端清单」。</p>'
-    + dfCheck('update.autoCheck', '自动检查更新')
-    + dfText('update.checkIntervalHours', '检查间隔（小时）', 'number')
-    + dfSelect('update.prompt', '提示方式', prompts)
-    + '</div>'
-
-    + '<div class="df-block"><h3>IPTV 套餐下发</h3>' + deviceIptvBlock() + '</div>'
-
-    + '<div class="df-block"><h3>IPTV 请求头</h3>'
-    + dfText('iptv.requestHeaders.userAgent', 'User-Agent')
-    + dfText('iptv.requestHeaders.referer', 'Referer')
-    + dfTextArea('iptv.requestHeaders.cookie', 'Cookie（形如 a=b; c=d）', 2)
-    + '<p class="meta">这三项随拉流与播放请求一起带给源站，用于少数需要防盗链 Referer / 专用 UA 的源。'
-    + '<b>留空＝不改动终端现有值</b>（升级后终端上已配好的请求头不会被清掉）；'
-    + '改动按字段生效，不需要勾「云端接管本节」，终端下一次同步（约 3 分钟内）后生效。</p>'
-    + '</div>'
-
-    + '<div class="df-block"><h3>TVBox 站点下发</h3>' + deviceVodBlock() + '</div>'
-
-    + '<div class="df-block"><h3>网盘凭证下发</h3>' + devicePanBlock() + '</div>'
-
+    + sectionModules().map((mod) => sectionBlockHtml(mod)).join('')
     + '</div>';
+}
+
+function sectionBlockHtml(mod) {
+  return '<div class="df-block" data-section-block="' + esc(mod.id) + '">'
+    + '<h3>' + esc(mod.title) + '</h3>' + mod.render() + '</div>';
+}
+
+/** 横向模块卡片：内容再多也只占一行，左右滑动即可看到全部模块。 */
+function sectionCardsHtml() {
+  return '<p class="hint">配置项已经按模块收进下面的横向列表：点卡片只编辑这一块，'
+    + '改完点「完成」；整份配置仍需点页面底部的保存/下发按钮才会生效。</p>'
+    + '<div class="section-card-row">' + sectionModules().map((mod, index) =>
+      '<button type="button" class="section-card" data-section="' + esc(mod.id) + '"'
+      + ' title="编辑' + esc(mod.title) + '">'
+      + '<span class="section-card-index">' + String(index + 1).padStart(2, '0') + '</span>'
+      + '<strong>' + esc(mod.title) + '</strong>'
+      + '<span class="section-card-summary">' + esc(mod.summary()) + '</span>'
+      + '<span class="section-card-edit">点击编辑 →</span>'
+      + '</button>').join('') + '</div>';
+}
+
+/** 弹窗只有在编辑套餐或单终端时才有意义；切页/返回列表时必须自动关掉。 */
+function sectionModalAllowed() {
+  return (state.activeTab === 'bundles' && !!state.bundleId) || state.extraMode === 'device';
+}
+
+function renderSectionModal() {
+  const mask = $('sectionModal');
+  if (!mask) return;
+  const mod = state.sectionModalId ? sectionModules().find((item) => item.id === state.sectionModalId) : null;
+  if (!mod || !sectionModalAllowed()) { closeSectionModal(); return; }
+  mask.hidden = false;
+  const title = $('sectionModalTitle');
+  if (title) title.textContent = mod.title;
+  const body = $('sectionModalBody');
+  if (body) {
+    // 部分控件（勾选线路 / 上传图片）会重绘面板；保留滚动位置，别把用户弹回顶部。
+    const top = body.scrollTop;
+    body.innerHTML = '<div class="df-grid">' + sectionBlockHtml(mod) + '</div>';
+    body.scrollTop = top;
+  }
+}
+
+function openSectionModal(id) {
+  if (!sectionModalAllowed()) return;
+  state.sectionModalId = id;
+  renderSectionModal();
+}
+
+function closeSectionModal() {
+  state.sectionModalId = '';
+  const mask = $('sectionModal');
+  if (mask) mask.hidden = true;
 }
 
 function renderDeviceEditor() {
@@ -6101,7 +6238,7 @@ function renderDeviceEditor() {
     + '不会影响其它终端或全局模板。若这台终端已绑定套餐，套餐每次同步都会覆盖这里的改动——'
     + '<b>要长期生效请改套餐</b>。改完点「下发配置」：先保存本页改动，再生成新 revision，'
     + '终端（3.0.18+）约 3 分钟内自动同步；影音页的「重新获取配置」可让终端立即重拉。</p>'
-    + sectionsFormHtml()
+    + sectionCardsHtml()
     + '<div class="toolbar" style="margin-top:16px">'
     + '<button class="primary" data-extra="device-push">下发配置到这台终端</button>'
     + '<button class="ghost" data-extra="device-save">仅保存（不生成额外 revision）</button>'
@@ -6621,6 +6758,52 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
+  // ---- 套餐 / 单终端模块弹窗：只代理弹窗内的控件，不重复 #panel 的全局监听 ----
+  const sectionMask = $('sectionModal');
+  if (sectionMask) {
+    sectionMask.addEventListener('click', (event) => {
+      const closeButton = event.target.closest('button[data-section-modal]');
+      if (closeButton) { closeSectionModal(); return; }
+      const actionButton = event.target.closest('button[data-action]');
+      if (actionButton) { onAction(actionButton); return; }
+      const libButton = event.target.closest('button[data-lib]');
+      if (libButton) { onLibraryAction(libButton); return; }
+      const panButton = event.target.closest('button[data-pan]');
+      if (panButton) {
+        // 跳到网盘页后弹窗已经没有宿主页面，留着只会盖住新页面。
+        if (panButton.dataset.pan === 'goto-lib') closeSectionModal();
+        onPanAction(panButton);
+        return;
+      }
+      if (event.target === sectionMask) closeSectionModal();
+    });
+    sectionMask.addEventListener('change', (event) => {
+      const target = event.target;
+      if ('qrUpload' in target.dataset) {
+        const file = target.files && target.files[0];
+        if (file) uploadQrImage(file);
+        return;
+      }
+      if ('wallpaperUpload' in target.dataset) {
+        const file = target.files && target.files[0];
+        if (file) uploadWallpaper(file);
+        return;
+      }
+      if (target.dataset.panInput) { onPanFormInput(target); return; }
+      if (applyDfControl(target)) return;
+      if (target.dataset.menu) onMenuToggle(target);
+      else onFieldChange(target);
+    });
+    sectionMask.addEventListener('input', (event) => {
+      const target = event.target;
+      if (target.dataset.panInput) { onPanFormInput(target); return; }
+      if (target.dataset.df || target.dataset.dfMulti) { applyDfControl(target); return; }
+      if (target.tagName === 'TEXTAREA' || target.type === 'text' || target.type === 'number') {
+        onFieldChange(target);
+      }
+    });
+  }
+
   $('tabs').addEventListener('click', (event) => {
     const button = event.target.closest('button[data-tab]');
     if (!button) return;
@@ -6635,6 +6818,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
   // ---- 套餐管理 ----
   $('panel').addEventListener('click', (event) => {
+    const sectionButton = event.target.closest('button[data-section]');
+    if (sectionButton) { openSectionModal(sectionButton.dataset.section); return; }
     const button = event.target.closest('button[data-bundle]');
     if (!button) return;
     const action = button.dataset.bundle;
@@ -6728,6 +6913,8 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   $('extra').addEventListener('click', (event) => {
+    const sectionButton = event.target.closest('button[data-section]');
+    if (sectionButton) { openSectionModal(sectionButton.dataset.section); return; }
     // 单终端抽屉复用 panel 里的网盘块（勾账号 / 去网盘配置 / 刷新账号库），
     // 这些按钮带的是 data-pan，必须在这里也接一次，否则抽屉里点了没反应。
     const panButton = event.target.closest('button[data-pan]');
@@ -6737,7 +6924,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const button = event.target.closest('button[data-extra]');
     if (!button) return;
     const kind = button.dataset.extra;
-    if (kind === 'close') { state.extraMode = null; renderExtra(); }
+    if (kind === 'close') { closeSectionModal(); state.extraMode = null; renderExtra(); }
     else if (kind === 'raw-apply') applyRaw();
     else if (kind === 'rollback') rollback(button.dataset.rev);
     else if (kind === 'device-save') save();

@@ -314,6 +314,58 @@ textarea.raw {
 .bundle-card .bundle-head strong { font-size: 15px; }
 .bundle-card .toolbar { margin-top: 10px; }
 
+/* ---- 套餐 / 单终端配置模块：横向卡片 + 单模块弹窗 ---- */
+/* 内容逐年变多，一整页竖排会把「改哪一项」淹没在滚动里；固定宽度横向排，
+   窄屏可左右滑动，始终只露出当前要编辑的模块摘要。 */
+.section-card-row {
+  display: flex; gap: 12px; margin-top: 12px; padding: 2px 2px 10px;
+  overflow-x: auto; scroll-snap-type: x proximity;
+}
+.section-card {
+  flex: 0 0 216px; scroll-snap-align: start;
+  display: flex; flex-direction: column; align-items: flex-start; gap: 8px;
+  min-height: 132px; padding: 14px 15px; text-align: left;
+  background: var(--card); color: var(--foreground);
+  border: 1px solid var(--border); border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-sm); cursor: pointer;
+  transition: border-color .15s, box-shadow .15s, transform .15s;
+}
+.section-card:hover {
+  border-color: color-mix(in oklch, var(--primary) 45%, var(--border));
+  box-shadow: var(--shadow-md);
+  transform: translateY(-2px);
+}
+.section-card:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+.section-card-index {
+  font-size: 11px; font-weight: 700; letter-spacing: .08em;
+  color: var(--primary);
+}
+.section-card strong { font-size: 14px; line-height: 1.35; }
+.section-card-summary {
+  font-size: 12px; line-height: 1.5; color: var(--muted-foreground);
+  word-break: break-word;
+}
+.section-card-edit {
+  margin-top: auto; font-size: 12px; font-weight: 600; color: var(--primary);
+}
+.section-modal-card {
+  width: min(900px, 100%); max-height: 88vh;
+  display: flex; flex-direction: column;
+  padding: 18px 20px;
+  background: var(--card); color: var(--card-foreground);
+  border: 1px solid var(--border); border-radius: var(--radius-xl);
+  box-shadow: var(--shadow-lg);
+}
+.section-modal-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding-bottom: 10px; border-bottom: 1px solid var(--border);
+}
+.section-modal-head h2 { margin: 0; font-size: 17px; font-weight: 600; }
+.section-modal-body { flex: 1; min-height: 0; overflow: auto; padding: 12px 2px; }
+.section-modal-body .df-grid { margin-top: 0; }
+.section-modal-foot { margin: 0; padding-top: 10px; border-top: 1px solid var(--border); }
+.section-modal-foot .meta { align-self: center; }
+
 /* ---- 单终端 / 套餐共用配置表单 ---- */
 .df-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 14px; margin-top: 12px; }
 .df-block {
